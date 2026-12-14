@@ -171,11 +171,6 @@ input {
   border-color: var(--accent);
 }
 
-.cam-btn.danger {
-  background: rgba(239, 68, 68, 0.85);
-  border-color: rgba(255, 255, 255, 0.25);
-}
-
 .cam-center-overlay {
   position: relative;
   z-index: 15;
@@ -394,33 +389,6 @@ input {
   gap: 10px;
 }
 
-.stats-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
-  gap: 10px;
-  margin-top: 14px;
-}
-
-.stat-tile {
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 10px 12px;
-}
-
-.stat-label {
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--text-muted);
-}
-
-.stat-value {
-  font-size: 16px;
-  font-weight: 700;
-  margin-top: 4px;
-}
-
 .control-group {
   display: flex;
   flex-direction: column;
@@ -555,26 +523,6 @@ input[type='range'] {
   flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 12px;
-}
-
-.hint-box {
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--text-muted);
-  background: rgba(56, 189, 248, 0.08);
-  border: 1px solid rgba(56, 189, 248, 0.22);
-  border-radius: 10px;
-  padding: 10px 12px;
-}
-
-.hint-box strong {
-  color: var(--text);
-}
-
-.divider {
-  height: 1px;
-  background: var(--border);
-  margin: 4px 0;
 }
 
 .stats-bar {

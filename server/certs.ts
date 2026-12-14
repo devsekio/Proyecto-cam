@@ -174,9 +174,9 @@ function generateLocalServerCert(ips: string[]): void {
 export function ensureLocalCerts(force = false): CertBundle {
   fs.mkdirSync(CERTS_DIR, { recursive: true });
   const currentIPs = collectCurrentIPs();
+  let previousIPs: string[] = [];
 
   if (
-    !force &&
     fs.existsSync(SERVER_KEY_PATH) &&
     fs.existsSync(SERVER_CERT_PATH) &&
     fs.existsSync(META_PATH)
@@ -188,11 +188,12 @@ export function ensureLocalCerts(force = false): CertBundle {
         generatedAt?: string;
       };
       const savedIPs = Array.isArray(meta.ips) ? meta.ips : [];
+      previousIPs = savedIPs;
       const allCovered = currentIPs.every((ip) => savedIPs.includes(ip));
       const ageMs = Date.now() - new Date(meta.generatedAt || 0).getTime();
       const notExpired = ageMs < 300 * 24 * 60 * 60 * 1000;
 
-      if (allCovered && notExpired) {
+      if (!force && allCovered && notExpired) {
         return {
           key: fs.readFileSync(SERVER_KEY_PATH, 'utf8'),
           cert: fs.readFileSync(SERVER_CERT_PATH, 'utf8'),
@@ -209,10 +210,15 @@ export function ensureLocalCerts(force = false): CertBundle {
     }
   }
 
-  console.log(`[certs] Generando certificados HTTPS locales para IPs: ${currentIPs.join(', ')}`);
-  const usedMkcert = tryMkcert(currentIPs);
+  // Merge previous PCs' IPs with current PC's IPs (up to 24) so a portable repo works seamlessly across multiple PCs
+  const targetIPs = Array.from(new Set([...previousIPs, ...currentIPs]))
+    .slice(-24)
+    .sort();
+
+  console.log(`[certs] Generando certificados HTTPS locales para IPs: ${targetIPs.join(', ')}`);
+  const usedMkcert = tryMkcert(targetIPs);
   if (!usedMkcert) {
-    generateLocalServerCert(currentIPs);
+    generateLocalServerCert(targetIPs);
   }
 
   return {
@@ -222,7 +228,7 @@ export function ensureLocalCerts(force = false): CertBundle {
     certPath: SERVER_CERT_PATH,
     caCertPath: fs.existsSync(CA_CERT_PATH) ? CA_CERT_PATH : null,
     mode: usedMkcert ? 'mkcert' : 'local-ca',
-    ips: currentIPs,
+    ips: targetIPs,
     regenerated: true,
   };
 }

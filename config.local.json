@@ -1,0 +1,25 @@
+{
+  "cameraConfig": {
+    "facingMode": "environment",
+    "preset": "1080p30",
+    "maxBitrateKbps": 5500,
+    "zoom": 1,
+    "torch": false,
+    "oledBlackout": false,
+    "autoEcoMode": true,
+    "transportMode": "auto"
+  },
+  "visualConfig": {
+    "mirrorX": false,
+    "flipY": false,
+    "rotation": 90,
+    "digitalZoom": 1,
+    "panX": 0,
+    "panY": 0,
+    "brightness": 100,
+    "contrast": 100,
+    "saturation": 100,
+    "objectFit": "contain",
+    "showStandbyOverlay": false
+  }
+}

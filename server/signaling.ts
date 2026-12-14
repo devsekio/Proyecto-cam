@@ -416,7 +416,6 @@ export class SignalingHub {
         if (this.cameraClientId) {
           const camera = this.clients.get(this.cameraClientId);
           if (camera) {
-            this.send(camera, { type: 'request-reconnect' });
             for (const c of this.clients.values()) {
               if (c.isViewer) {
                 this.send(camera, {

@@ -41,9 +41,9 @@ import {
 } from '@shared/protocol';
 import { SignalingClient } from '../webrtc/signalingClient';
 import {
+  acceptIncomingVideoOffer,
   buildVideoStyle,
   collectInboundVideoStats,
-  createLocalPeerConnection,
   type StatsTracker,
 } from '../webrtc/rtcHelpers';
 import { TcpStreamReceiver } from '../webrtc/tcpStream';
@@ -232,67 +232,23 @@ export function ControlPage() {
 
       stopTcpPreview();
       closePreviewPeer();
-      const pc = createLocalPeerConnection();
-      pcRef.current = pc;
 
-      pc.ontrack = (event) => {
-        const stream = event.streams[0] || new MediaStream([event.track]);
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          void videoRef.current.play().catch(() => undefined);
-        }
-      };
-
-      pc.oniceconnectionstatechange = () => {
-        if (pc.iceConnectionState === 'failed') {
+      await acceptIncomingVideoOffer({
+        fromId,
+        sdp,
+        signaling,
+        onPeerCreated: (pc) => {
+          pcRef.current = pc;
+        },
+        getVideoEl: () => videoRef.current,
+        pendingIce: pendingIceRef.current,
+        onIceFailed: () => {
           setPreviewHasStream(false);
           if (modeRef.current === 'auto' && previewStreamingActiveRef.current) {
             startTcpPreview();
           }
-        }
-      };
-
-      let answerSent = false;
-      const localIceBuffer: RTCIceCandidateInit[] = [];
-
-      pc.onicecandidate = (event) => {
-        if (event.candidate) {
-          const cand = event.candidate.toJSON();
-          if (answerSent) {
-            signaling.send({
-              type: 'rtc-ice',
-              targetId: fromId,
-              candidate: cand,
-            });
-          } else {
-            localIceBuffer.push(cand);
-          }
-        }
-      };
-
-      await pc.setRemoteDescription(new RTCSessionDescription(sdp));
-      const queued = pendingIceRef.current;
-      pendingIceRef.current = [];
-      for (const cand of queued) {
-        await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => undefined);
-      }
-
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-
-      signaling.send({
-        type: 'rtc-answer',
-        targetId: fromId,
-        sdp: pc.localDescription ?? answer,
+        },
       });
-      answerSent = true;
-      for (const cand of localIceBuffer) {
-        signaling.send({
-          type: 'rtc-ice',
-          targetId: fromId,
-          candidate: cand,
-        });
-      }
 
       scheduleAutoFallback();
     },

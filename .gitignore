@@ -1,6 +1,5 @@
 node_modules/
-dist/
-certs/
-config.local.json
+.vite/
 .DS_Store
+Thumbs.db
 *.log

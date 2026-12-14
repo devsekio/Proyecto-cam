@@ -1,5 +1,6 @@
 import type { CSSProperties } from 'react';
 import type { StreamStats, VisualConfig } from '@shared/protocol';
+import type { SignalingClient } from './signalingClient';
 
 export function createLocalPeerConnection(): RTCPeerConnection {
   // Empty iceServers ensures 100% local LAN/Wi-Fi/USB peer-to-peer streaming with zero internet dependency
@@ -7,6 +8,87 @@ export function createLocalPeerConnection(): RTCPeerConnection {
     iceServers: [],
     bundlePolicy: 'max-bundle',
   });
+}
+
+export interface AcceptOfferOptions {
+  fromId: string;
+  sdp: RTCSessionDescriptionInit;
+  signaling: SignalingClient;
+  onPeerCreated: (pc: RTCPeerConnection) => void;
+  getVideoEl: () => HTMLVideoElement | null;
+  pendingIce: RTCIceCandidateInit[];
+  onIceFailed: () => void;
+}
+
+export async function acceptIncomingVideoOffer({
+  fromId,
+  sdp,
+  signaling,
+  onPeerCreated,
+  getVideoEl,
+  pendingIce,
+  onIceFailed,
+}: AcceptOfferOptions): Promise<RTCPeerConnection> {
+  const pc = createLocalPeerConnection();
+  onPeerCreated(pc);
+
+  pc.ontrack = (event) => {
+    const stream = event.streams[0] || new MediaStream([event.track]);
+    const videoEl = getVideoEl();
+    if (videoEl) {
+      videoEl.srcObject = stream;
+      void videoEl.play().catch(() => undefined);
+    }
+  };
+
+  pc.oniceconnectionstatechange = () => {
+    if (pc.iceConnectionState === 'failed') {
+      onIceFailed();
+    }
+  };
+
+  let answerSent = false;
+  const localIceBuffer: RTCIceCandidateInit[] = [];
+
+  pc.onicecandidate = (event) => {
+    if (event.candidate) {
+      const cand = event.candidate.toJSON();
+      if (answerSent) {
+        signaling.send({
+          type: 'rtc-ice',
+          targetId: fromId,
+          candidate: cand,
+        });
+      } else {
+        localIceBuffer.push(cand);
+      }
+    }
+  };
+
+  await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+  const queued = pendingIce.splice(0, pendingIce.length);
+  for (const cand of queued) {
+    await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => undefined);
+  }
+
+  const answer = await pc.createAnswer();
+  await pc.setLocalDescription(answer);
+
+  signaling.send({
+    type: 'rtc-answer',
+    targetId: fromId,
+    sdp: pc.localDescription ?? answer,
+  });
+  answerSent = true;
+  for (const cand of localIceBuffer) {
+    signaling.send({
+      type: 'rtc-ice',
+      targetId: fromId,
+      candidate: cand,
+    });
+  }
+
+  return pc;
 }
 
 function scoreH264Codec(sdpFmtpLine?: string): number {

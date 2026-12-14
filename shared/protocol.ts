@@ -219,5 +219,4 @@ export type WsServerMessage =
   | { type: 'rtc-offer'; fromId: string; sdp: RTCSessionDescriptionInit }
   | { type: 'rtc-answer'; fromId: string; sdp: RTCSessionDescriptionInit }
   | { type: 'rtc-ice'; fromId: string; candidate: RTCIceCandidateInit }
-  | { type: 'request-reconnect' }
   | { type: 'pong' };
