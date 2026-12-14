@@ -26,6 +26,27 @@ function isLocalRequest(req: http.IncomingMessage): boolean {
   return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
 }
 
+function listenDualStack(server: http.Server | https.Server, port: number): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const onError = (err: NodeJS.ErrnoException) => {
+      if (err.code === 'EAFNOSUPPORT' || err.code === 'EADDRNOTAVAIL') {
+        server.once('error', reject);
+        server.listen(port, '0.0.0.0', () => {
+          server.off('error', reject);
+          resolve();
+        });
+        return;
+      }
+      reject(err);
+    };
+    server.once('error', onError);
+    server.listen(port, () => {
+      server.off('error', onError);
+      resolve();
+    });
+  });
+}
+
 async function start(): Promise<void> {
   let certBundle = ensureLocalCerts(false);
 
@@ -241,8 +262,8 @@ async function start(): Promise<void> {
   attachUpgrade(httpsServer, true);
 
   await Promise.all([
-    new Promise<void>((resolve) => httpServer.listen(HTTP_PORT, '0.0.0.0', resolve)),
-    new Promise<void>((resolve) => httpsServer.listen(HTTPS_PORT, '0.0.0.0', resolve)),
+    listenDualStack(httpServer, HTTP_PORT),
+    listenDualStack(httpsServer, HTTPS_PORT),
   ]);
 
   const interfaces = await getNetworkInterfacesWithQR(HTTPS_PORT);

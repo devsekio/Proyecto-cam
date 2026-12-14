@@ -47,10 +47,16 @@ End If
 ' 4. Iniciar el servidor en segundo plano (100% oculto, sin ventana de terminal) si aun no esta activo
 If Not IsServerReady(healthUrl) Then
   shell.Run """" & nodeExe & """ """ & dir & "\dist\server\index.js""", 0, False
-  For i = 1 To 30
+  For i = 1 To 50
     WScript.Sleep 150
     If IsServerReady(healthUrl) Then Exit For
   Next
+  If Not IsServerReady(healthUrl) Then
+    MsgBox "No se pudo iniciar el servidor local de Proyecto-Cam en el puerto 3000." & vbCrLf & vbCrLf & _
+           "Verifica que los puertos 3000 y 3443 no esten ocupados o ejecuta 'npm start' en una terminal para ver el detalle.", _
+           vbCritical, "Proyecto-Cam"
+    WScript.Quit 1
+  End If
 End If
 
 ' 5. Abrir directamente en Modo Aplicacion independiente (Brave -> Chrome -> Edge)
@@ -67,16 +73,25 @@ WScript.Quit 0
 ' --- Funciones auxiliares ---
 
 Function IsServerReady(url)
+  IsServerReady = False
   On Error Resume Next
-  Dim http
+  Dim http, statusCode
   Set http = CreateObject("WinHttp.WinHttpRequest.5.1")
+  If Err.Number <> 0 Then
+    Err.Clear
+    On Error GoTo 0
+    Exit Function
+  End If
   http.SetTimeouts 400, 400, 400, 400
   http.Open "GET", url, False
   http.Send
-  If Err.Number = 0 And http.Status = 200 Then
-    IsServerReady = True
-  Else
-    IsServerReady = False
+  If Err.Number = 0 Then
+    statusCode = http.Status
+    If Err.Number = 0 Then
+      If statusCode = 200 Then
+        IsServerReady = True
+      End If
+    End If
   End If
   Err.Clear
   On Error GoTo 0
@@ -84,11 +99,6 @@ End Function
 
 Function FindNodeExe()
   Dim pf, pfx86, localApp, candidates, candidate
-  If shell.Run("cmd /c where node >nul 2>&1", 0, True) = 0 Then
-    FindNodeExe = "node"
-    Exit Function
-  End If
-
   pf = shell.ExpandEnvironmentStrings("%ProgramFiles%")
   pfx86 = shell.ExpandEnvironmentStrings("%ProgramFiles(x86)%")
   localApp = shell.ExpandEnvironmentStrings("%LOCALAPPDATA%")
@@ -105,6 +115,11 @@ Function FindNodeExe()
       Exit Function
     End If
   Next
+
+  If shell.Run("cmd /c where node >nul 2>&1", 0, True) = 0 Then
+    FindNodeExe = "node"
+    Exit Function
+  End If
 
   FindNodeExe = ""
 End Function
