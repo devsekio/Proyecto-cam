@@ -21,6 +21,11 @@ const USE_PROD_STATIC =
   !IS_DEV_FLAG &&
   (process.env.NODE_ENV === 'production' || fs.existsSync(path.join(DIST_WEB_DIR, 'index.html')));
 
+function isLocalRequest(req: http.IncomingMessage): boolean {
+  const remote = req.socket?.remoteAddress || '';
+  return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+}
+
 async function start(): Promise<void> {
   let certBundle = ensureLocalCerts(false);
 
@@ -37,7 +42,11 @@ async function start(): Promise<void> {
     });
   });
 
-  app.get('/api/network', async (_req, res) => {
+  app.get('/api/network', async (req, res) => {
+    if (!isLocalRequest(req)) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
     try {
       const interfaces = await getNetworkInterfacesWithQR(HTTPS_PORT);
       const payload: NetworkApiResponse = {
@@ -75,7 +84,11 @@ async function start(): Promise<void> {
   );
 
   // Live certificate refresh when a new network interface (e.g. iPhone USB cable) is plugged in
-  app.post('/api/certs/refresh', async (_req, res) => {
+  app.post('/api/certs/refresh', async (req, res) => {
+    if (!isLocalRequest(req)) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
     try {
       certBundle = ensureLocalCerts(false);
       if (certBundle.regenerated) {
@@ -97,15 +110,29 @@ async function start(): Promise<void> {
 
   // Allow clean 1-click app shutdown strictly from localhost (PC app window)
   app.post('/api/shutdown', (req, res) => {
-    const remote = req.socket.remoteAddress || '';
-    const isLocal =
-      remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
-    if (!isLocal) {
+    if (!isLocalRequest(req)) {
       res.status(403).json({ error: 'Forbidden' });
       return;
     }
     res.json({ ok: true });
     setTimeout(() => shutdown(), 150);
+  });
+
+  // Restrict PC control dashboard (/control) and OBS scene (/obs) strictly to localhost
+  app.use((req, res, next) => {
+    if (isLocalRequest(req)) {
+      return next();
+    }
+    const p = req.path;
+    if (p === '/') {
+      res.redirect('/cam');
+      return;
+    }
+    if (p === '/control' || p.startsWith('/control/') || p === '/obs' || p.startsWith('/obs/')) {
+      res.status(403).type('text/plain').send('Acceso permitido unicamente desde esta PC (localhost).');
+      return;
+    }
+    next();
   });
 
   // Local Virtual Camera bridge (/api/vcam/* and /vcam WebSocket) for Discord, Zoom, Meet, Teams
@@ -167,12 +194,20 @@ async function start(): Promise<void> {
 
   // WebSocket signaling (/ws), local TCP video relay (/stream), and local Virtual Camera bridge (/vcam)
   const wss = new WebSocketServer({ noServer: true });
-  const hub = new SignalingHub(wss);
+  const hub = new SignalingHub(wss, {
+    onAllLocalClientsClosed:
+      !IS_DEV_FLAG && process.env.NO_AUTO_SHUTDOWN !== '1'
+        ? () => {
+            console.log('[server] Ventana cerrada y sin clientes locales activos; apagando servidor...');
+            shutdown();
+          }
+        : undefined,
+  });
 
   const streamWss = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
   const streamRelay = new StreamRelay(streamWss);
 
-  const attachUpgrade = (server: http.Server | https.Server) => {
+  const attachUpgrade = (server: http.Server | https.Server, destroyUnknown: boolean) => {
     server.on('upgrade', (req, socket, head) => {
       if ('setNoDelay' in socket && typeof socket.setNoDelay === 'function') {
         socket.setNoDelay(true);
@@ -194,12 +229,16 @@ async function start(): Promise<void> {
         vcamWss.handleUpgrade(req, socket, head, (ws) => {
           vcamWss.emit('connection', ws, req);
         });
+        return;
+      }
+      if (destroyUnknown) {
+        socket.destroy();
       }
     });
   };
 
-  attachUpgrade(httpServer);
-  attachUpgrade(httpsServer);
+  attachUpgrade(httpServer, USE_PROD_STATIC);
+  attachUpgrade(httpsServer, true);
 
   await Promise.all([
     new Promise<void>((resolve) => httpServer.listen(HTTP_PORT, '0.0.0.0', resolve)),

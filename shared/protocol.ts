@@ -192,7 +192,8 @@ export interface StateSnapshot {
 
 export type WsClientMessage =
   | { type: 'register'; role: ClientRole }
-  | { type: 'viewer-join' }
+  | { type: 'viewer-join'; fullQuality?: boolean }
+  | { type: 'viewer-quality'; fullQuality: boolean }
   | { type: 'viewer-leave' }
   | { type: 'rtc-offer'; targetId: string; sdp: RTCSessionDescriptionInit }
   | { type: 'rtc-answer'; targetId: string; sdp: RTCSessionDescriptionInit }
@@ -212,7 +213,8 @@ export type WsServerMessage =
   | { type: 'visual-config'; config: VisualConfig }
   | { type: 'camera-status'; status: CameraStatus }
   | { type: 'obs-stats'; stats: StreamStats | null; obsCount: number }
-  | { type: 'viewer-join'; viewerId: string; viewerRole?: ClientRole }
+  | { type: 'viewer-join'; viewerId: string; viewerRole?: ClientRole; fullQuality?: boolean }
+  | { type: 'viewer-quality'; viewerId: string; fullQuality: boolean }
   | { type: 'viewer-leave'; viewerId: string }
   | { type: 'camera-ready'; cameraId: string }
   | { type: 'camera-disconnected' }

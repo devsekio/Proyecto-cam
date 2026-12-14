@@ -26,6 +26,7 @@ interface ConnectedClient {
   ws: WebSocket;
   remoteIp: string;
   isViewer: boolean;
+  fullQuality: boolean;
   alive: boolean;
 }
 
@@ -158,8 +159,15 @@ export class SignalingHub {
   private obsStats: StreamStats | null = null;
   private saveTimer: NodeJS.Timeout | null = null;
   private heartbeatTimer: NodeJS.Timeout;
+  private hadControlClient = false;
+  private idleShutdownTimer: NodeJS.Timeout | null = null;
+  private onAllLocalClientsClosed?: () => void;
 
-  constructor(private wss: WebSocketServer) {
+  constructor(
+    private wss: WebSocketServer,
+    options?: { onAllLocalClientsClosed?: () => void },
+  ) {
+    this.onAllLocalClientsClosed = options?.onAllLocalClientsClosed;
     this.loadPersistedConfig();
 
     this.wss.on('connection', (ws, req) => this.handleConnection(ws, req));
@@ -178,8 +186,14 @@ export class SignalingHub {
 
   public dispose(): void {
     clearInterval(this.heartbeatTimer);
+    if (this.idleShutdownTimer) {
+      clearTimeout(this.idleShutdownTimer);
+      this.idleShutdownTimer = null;
+    }
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+      this.saveConfigNow();
     }
   }
 
@@ -210,18 +224,23 @@ export class SignalingHub {
     }
   }
 
+  private saveConfigNow(): void {
+    try {
+      const payload: PersistedConfig = {
+        cameraConfig: { ...this.cameraConfig, oledBlackout: false },
+        visualConfig: this.visualConfig,
+      };
+      fs.writeFileSync(CONFIG_PATH, JSON.stringify(payload, null, 2));
+    } catch {
+      // Non-fatal
+    }
+  }
+
   private scheduleSaveConfig(): void {
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => {
-      try {
-        const payload: PersistedConfig = {
-          cameraConfig: { ...this.cameraConfig, oledBlackout: false },
-          visualConfig: this.visualConfig,
-        };
-        fs.writeFileSync(CONFIG_PATH, JSON.stringify(payload, null, 2));
-      } catch {
-        // Non-fatal
-      }
+      this.saveTimer = null;
+      this.saveConfigNow();
     }, 300);
   }
 
@@ -247,6 +266,36 @@ export class SignalingHub {
     return count;
   }
 
+  private getLocalDesktopClientCount(): number {
+    let count = 0;
+    for (const client of this.clients.values()) {
+      if (client.role === 'control' || client.role === 'obs') {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  private cancelIdleShutdown(): void {
+    if (this.idleShutdownTimer) {
+      clearTimeout(this.idleShutdownTimer);
+      this.idleShutdownTimer = null;
+    }
+  }
+
+  private checkIdleShutdown(): void {
+    if (!this.hadControlClient || !this.onAllLocalClientsClosed) return;
+    if (this.getLocalDesktopClientCount() > 0) return;
+
+    this.cancelIdleShutdown();
+    this.idleShutdownTimer = setTimeout(() => {
+      this.idleShutdownTimer = null;
+      if (this.hadControlClient && this.getLocalDesktopClientCount() === 0) {
+        this.onAllLocalClientsClosed?.();
+      }
+    }, 5000);
+  }
+
   private getStateSnapshot(): StateSnapshot {
     return {
       cameraConfig: this.cameraConfig,
@@ -266,6 +315,7 @@ export class SignalingHub {
       ws,
       remoteIp,
       isViewer: false,
+      fullQuality: false,
       alive: true,
     };
     this.clients.set(id, client);
@@ -300,7 +350,11 @@ export class SignalingHub {
       }
 
       case 'viewer-join': {
+        if (!isLoopback(client.remoteIp) || (client.role !== 'control' && client.role !== 'obs')) {
+          return;
+        }
         client.isViewer = true;
+        client.fullQuality = Boolean(msg.fullQuality);
         if (this.cameraClientId) {
           const camera = this.clients.get(this.cameraClientId);
           if (camera) {
@@ -308,6 +362,25 @@ export class SignalingHub {
               type: 'viewer-join',
               viewerId: client.id,
               viewerRole: client.role ?? undefined,
+              fullQuality: client.fullQuality,
+            });
+          }
+        }
+        return;
+      }
+
+      case 'viewer-quality': {
+        if (!isLoopback(client.remoteIp) || (client.role !== 'control' && client.role !== 'obs')) {
+          return;
+        }
+        client.fullQuality = Boolean(msg.fullQuality);
+        if (client.isViewer && this.cameraClientId) {
+          const camera = this.clients.get(this.cameraClientId);
+          if (camera) {
+            this.send(camera, {
+              type: 'viewer-quality',
+              viewerId: client.id,
+              fullQuality: client.fullQuality,
             });
           }
         }
@@ -315,8 +388,10 @@ export class SignalingHub {
       }
 
       case 'viewer-leave': {
+        if (!isLoopback(client.remoteIp)) return;
         if (client.isViewer) {
           client.isViewer = false;
+          client.fullQuality = false;
           if (this.cameraClientId) {
             const camera = this.clients.get(this.cameraClientId);
             if (camera) {
@@ -365,6 +440,9 @@ export class SignalingHub {
       }
 
       case 'update-camera-config': {
+        if (!isLoopback(client.remoteIp) && client.id !== this.cameraClientId) {
+          return;
+        }
         this.cameraConfig = { ...this.cameraConfig, ...msg.patch };
         this.scheduleSaveConfig();
         this.broadcastToRole('camera', { type: 'camera-config', config: this.cameraConfig }, client.id);
@@ -374,6 +452,7 @@ export class SignalingHub {
       }
 
       case 'update-visual-config': {
+        if (!isLoopback(client.remoteIp)) return;
         this.visualConfig = { ...this.visualConfig, ...msg.patch };
         this.scheduleSaveConfig();
         this.broadcastToRole('obs', { type: 'visual-config', config: this.visualConfig }, client.id);
@@ -382,6 +461,7 @@ export class SignalingHub {
       }
 
       case 'reset-visual-config': {
+        if (!isLoopback(client.remoteIp)) return;
         this.visualConfig = { ...DEFAULT_VISUAL_CONFIG };
         this.scheduleSaveConfig();
         this.broadcastToRole('obs', { type: 'visual-config', config: this.visualConfig });
@@ -413,6 +493,9 @@ export class SignalingHub {
       }
 
       case 'request-reconnect': {
+        if (!isLoopback(client.remoteIp) && client.id !== this.cameraClientId) {
+          return;
+        }
         if (this.cameraClientId) {
           const camera = this.clients.get(this.cameraClientId);
           if (camera) {
@@ -422,6 +505,7 @@ export class SignalingHub {
                   type: 'viewer-join',
                   viewerId: c.id,
                   viewerRole: c.role ?? undefined,
+                  fullQuality: c.fullQuality,
                 });
               }
             }
@@ -433,7 +517,20 @@ export class SignalingHub {
   }
 
   private registerClient(client: ConnectedClient, role: ClientRole): void {
+    // Only localhost (this PC) is permitted to register as control dashboard or OBS viewer
+    if ((role === 'control' || role === 'obs') && !isLoopback(client.remoteIp)) {
+      client.ws.close(1008, 'Desktop roles restricted to localhost');
+      return;
+    }
+
     client.role = role;
+    if (role === 'control') {
+      this.hadControlClient = true;
+      this.cancelIdleShutdown();
+    } else if (role === 'obs') {
+      this.cancelIdleShutdown();
+    }
+
     console.log(`[ws] conectado: ${role} (${client.remoteIp})`);
     this.send(client, { type: 'registered', clientId: client.id, role });
     this.send(client, { type: 'state-sync', state: this.getStateSnapshot() });
@@ -462,6 +559,7 @@ export class SignalingHub {
             type: 'viewer-join',
             viewerId: viewer.id,
             viewerRole: viewer.role ?? undefined,
+            fullQuality: viewer.fullQuality,
           });
         }
       }
@@ -532,6 +630,10 @@ export class SignalingHub {
         stats: this.obsStats,
         obsCount,
       });
+    }
+
+    if (client.role === 'control' || client.role === 'obs') {
+      this.checkIdleShutdown();
     }
   }
 }

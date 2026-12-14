@@ -161,10 +161,11 @@ export function ensureLocalCerts(force = false) {
             // Regenerate below
         }
     }
-    // Merge previous PCs' IPs with current PC's IPs (up to 24) so a portable repo works seamlessly across multiple PCs
-    const targetIPs = Array.from(new Set([...previousIPs, ...currentIPs]))
-        .slice(-24)
-        .sort();
+    // Merge previous PCs' IPs with current PC's IPs (up to 24), always preserving all current IPs
+    const currentSet = new Set(currentIPs);
+    const historicalOnly = previousIPs.filter((ip) => !currentSet.has(ip));
+    const maxHistorical = Math.max(0, 24 - currentIPs.length);
+    const targetIPs = [...historicalOnly.slice(-maxHistorical), ...currentIPs].sort();
     console.log(`[certs] Generando certificados HTTPS locales para IPs: ${targetIPs.join(', ')}`);
     const usedMkcert = tryMkcert(targetIPs);
     if (!usedMkcert) {

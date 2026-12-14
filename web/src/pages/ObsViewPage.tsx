@@ -30,6 +30,7 @@ export function ObsViewPage() {
   const statsTrackerRef = useRef<StatsTracker>({ lastBytes: 0, lastTimestamp: 0 });
   const modeRef = useRef<CameraConfig['transportMode']>('auto');
   const streamingRef = useRef(false);
+  const offerGenRef = useRef(0);
 
   const [webrtcPlaying, setWebrtcPlaying] = useState(false);
   const [tcpPlaying, setTcpPlaying] = useState(false);
@@ -58,6 +59,7 @@ export function ObsViewPage() {
   }, []);
 
   const closePeer = useCallback(() => {
+    offerGenRef.current++;
     if (pcRef.current) {
       pcRef.current.onicecandidate = null;
       pcRef.current.oniceconnectionstatechange = null;
@@ -113,24 +115,34 @@ export function ObsViewPage() {
 
       stopTcp();
       closePeer();
+      const myGen = offerGenRef.current;
+      const isStale = () => offerGenRef.current !== myGen;
 
-      await acceptIncomingVideoOffer({
-        fromId,
-        sdp,
-        signaling,
-        onPeerCreated: (pc) => {
-          pcRef.current = pc;
-        },
-        getVideoEl: () => videoRef.current,
-        pendingIce: pendingIceRef.current,
-        onIceFailed: () => {
-          if (modeRef.current === 'auto') {
-            startTcp();
-          }
-        },
-      });
-
-      scheduleAutoFallback();
+      try {
+        await acceptIncomingVideoOffer({
+          fromId,
+          sdp,
+          signaling,
+          isStale,
+          onPeerCreated: (pc) => {
+            pcRef.current = pc;
+          },
+          getVideoEl: () => videoRef.current,
+          pendingIce: pendingIceRef.current,
+          onIceFailed: () => {
+            if (!isStale() && modeRef.current === 'auto') {
+              startTcp();
+            }
+          },
+        });
+        if (!isStale()) {
+          scheduleAutoFallback();
+        }
+      } catch {
+        if (!isStale()) {
+          closePeer();
+        }
+      }
     },
     [closePeer, scheduleAutoFallback, startTcp, stopTcp],
   );
@@ -274,7 +286,7 @@ export function ObsViewPage() {
     autoRotation,
     'obs-viewport',
   );
-  const canvasStyle = buildVideoStyle(visualConfig, extraZoom, false, 0, 'obs-viewport');
+  const canvasStyle = buildVideoStyle(visualConfig, extraZoom, false, autoRotation, 'obs-viewport');
   const hasStream = webrtcPlaying || tcpPlaying;
 
   return (

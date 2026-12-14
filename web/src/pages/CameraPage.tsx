@@ -24,6 +24,7 @@ interface WakeLockSentinelLike {
 interface ManagedPeer {
   pc: RTCPeerConnection;
   role: ClientRole;
+  fullQuality: boolean;
   disconnectTimer: number | null;
 }
 
@@ -287,7 +288,7 @@ export function CameraPage() {
     const hasObs = Array.from(peersRef.current.values()).some((entry) => entry.role === 'obs');
 
     for (const entry of peersRef.current.values()) {
-      const isSecondaryControl = hasObs && entry.role === 'control';
+      const isSecondaryControl = hasObs && entry.role === 'control' && !entry.fullQuality;
       await applyVideoBitrate(entry.pc, {
         maxBitrateKbps: cfg.maxBitrateKbps,
         maxFramerate: spec.fps,
@@ -331,7 +332,7 @@ export function CameraPage() {
   );
 
   const createOfferForViewer = useCallback(
-    async (viewerId: string, viewerRole: ClientRole = 'obs') => {
+    async (viewerId: string, viewerRole: ClientRole = 'obs', fullQuality = false) => {
       const stream = streamRef.current;
       const signaling = signalingRef.current;
       if (!stream || !signaling) return;
@@ -339,7 +340,12 @@ export function CameraPage() {
 
       closePeer(viewerId);
       const pc = createLocalPeerConnection();
-      const managed: ManagedPeer = { pc, role: viewerRole, disconnectTimer: null };
+      const managed: ManagedPeer = {
+        pc,
+        role: viewerRole,
+        fullQuality,
+        disconnectTimer: null,
+      };
       peersRef.current.set(viewerId, managed);
       syncPowerAndPreviewState();
 
@@ -352,7 +358,7 @@ export function CameraPage() {
       const cfg = configRef.current;
       const spec = QUALITY_PRESETS[cfg.preset];
       const hasObs = Array.from(peersRef.current.values()).some((entry) => entry.role === 'obs');
-      const isSecondaryControl = hasObs && viewerRole === 'control';
+      const isSecondaryControl = hasObs && viewerRole === 'control' && !fullQuality;
 
       await applyVideoBitrate(pc, {
         maxBitrateKbps: cfg.maxBitrateKbps,
@@ -715,7 +721,19 @@ export function CameraPage() {
         }
         case 'viewer-join': {
           if (streamRef.current) {
-            void createOfferForViewer(msg.viewerId, msg.viewerRole ?? 'obs');
+            void createOfferForViewer(
+              msg.viewerId,
+              msg.viewerRole ?? 'obs',
+              Boolean(msg.fullQuality),
+            );
+          }
+          break;
+        }
+        case 'viewer-quality': {
+          const entry = peersRef.current.get(msg.viewerId);
+          if (entry && entry.fullQuality !== msg.fullQuality) {
+            entry.fullQuality = msg.fullQuality;
+            void syncAllPeerBitrates();
           }
           break;
         }

@@ -1,4 +1,11 @@
 import { WebSocket } from 'ws';
+function isLocalSocket(remoteAddress) {
+    if (!remoteAddress)
+        return false;
+    return (remoteAddress === '127.0.0.1' ||
+        remoteAddress === '::1' ||
+        remoteAddress === '::ffff:127.0.0.1');
+}
 export class StreamRelay {
     wss;
     camera = null;
@@ -54,6 +61,11 @@ export class StreamRelay {
         const role = roleParam === 'camera' || roleParam === 'obs' || roleParam === 'control'
             ? roleParam
             : 'control';
+        // Only localhost (this PC) is allowed to receive video streams as a viewer
+        if (role !== 'camera' && !isLocalSocket(req?.socket?.remoteAddress)) {
+            ws.close(1008, 'Viewer roles restricted to localhost');
+            return;
+        }
         const peer = { role, ws, alive: true };
         ws.on('pong', () => {
             peer.alive = true;

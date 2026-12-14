@@ -33,6 +33,12 @@ namespace ProyectoCamVcam
             uint dwMaximumSizeLow,
             string lpName);
 
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr OpenFileMappingW(
+            uint dwDesiredAccess,
+            bool bInheritHandle,
+            string lpName);
+
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern IntPtr MapViewOfFile(
             IntPtr hFileMappingObject,
@@ -173,7 +179,7 @@ namespace ProyectoCamVcam
                 uint parsedW, parsedH;
                 if (uint.TryParse(args[0], out parsedW) && parsedW >= 320 && parsedW <= 3840)
                 {
-                    reqCx = parsedW & ~1u;
+                    reqCx = parsedW & ~3u;
                 }
                 if (uint.TryParse(args[1], out parsedH) && parsedH >= 240 && parsedH <= 2160)
                 {
@@ -199,29 +205,42 @@ namespace ProyectoCamVcam
             uint offset2 = offset1 + slotSize;
             uint totalSize = offset2 + slotSize;
 
+            // Reserve at least 1080p capacity on creation so switching 720p -> 1080p never fails on size
+            uint min1080Slot = Align32(FRAME_HEADER_SIZE + (1920u * 1080u * 3u / 2u));
+            uint mappingAllocSize = Math.Max(totalSize, offset0 + min1080Slot * 3u);
+
+            bool alreadyExisted = false;
             IntPtr hMap = CreateFileMappingW(
                 new IntPtr(-1),
                 IntPtr.Zero,
                 PAGE_READWRITE,
                 0,
-                totalSize,
+                mappingAllocSize,
                 "OBSVirtualCamVideo");
 
-            if (hMap == IntPtr.Zero)
+            if (hMap != IntPtr.Zero)
             {
-                Console.Error.WriteLine("ERR:CREATE_MAPPING_FAILED:" + Marshal.GetLastWin32Error());
-                return 2;
+                alreadyExisted = (Marshal.GetLastWin32Error() == ERROR_ALREADY_EXISTS);
             }
-
-            int lastErr = Marshal.GetLastWin32Error();
-            bool alreadyExisted = (lastErr == ERROR_ALREADY_EXISTS);
+            else
+            {
+                // Fallback if an external process created a smaller existing mapping that is still held open
+                int createErr = Marshal.GetLastWin32Error();
+                hMap = OpenFileMappingW(FILE_MAP_ALL_ACCESS, false, "OBSVirtualCamVideo");
+                if (hMap == IntPtr.Zero)
+                {
+                    Console.Error.WriteLine("ERR:CREATE_MAPPING_FAILED:" + createErr);
+                    return 2;
+                }
+                alreadyExisted = true;
+            }
 
             IntPtr mapPtr = MapViewOfFile(
                 hMap,
                 FILE_MAP_ALL_ACCESS,
                 0,
                 0,
-                alreadyExisted ? UIntPtr.Zero : new UIntPtr(totalSize));
+                alreadyExisted ? UIntPtr.Zero : new UIntPtr(mappingAllocSize));
 
             if (mapPtr == IntPtr.Zero)
             {

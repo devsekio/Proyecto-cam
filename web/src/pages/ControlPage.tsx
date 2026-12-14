@@ -85,6 +85,8 @@ export function ControlPage() {
   const vcamActiveRef = useRef(false);
   const vcamFeederRef = useRef<VirtualCamFeeder | null>(null);
   const vcamAutoTriggeredRef = useRef(false);
+  const activeRtcTrackRef = useRef<MediaStreamTrack | null>(null);
+  const offerGenRef = useRef(0);
 
   const [uiStage, setUiStage] = useState<UiStage>('welcome');
   const [showQrDrawer, setShowQrDrawer] = useState(false);
@@ -172,6 +174,8 @@ export function ControlPage() {
   }, []);
 
   const closePreviewPeer = useCallback(() => {
+    offerGenRef.current++;
+    activeRtcTrackRef.current = null;
     if (pcRef.current) {
       pcRef.current.onicecandidate = null;
       pcRef.current.oniceconnectionstatechange = null;
@@ -215,7 +219,10 @@ export function ControlPage() {
         previewStreamingActiveRef.current &&
         !tcpReceiverRef.current
       ) {
-        const playing = Boolean(videoRef.current && videoRef.current.videoWidth > 0);
+        const playing = Boolean(
+          (activeRtcTrackRef.current && activeRtcTrackRef.current.readyState === 'live') ||
+            (videoRef.current && videoRef.current.videoWidth > 0),
+        );
         if (!playing) {
           startTcpPreview();
         }
@@ -235,6 +242,12 @@ export function ControlPage() {
     setPreviewEnabled(shouldBeEnabledInUi);
 
     if (shouldActivelySubscribe === previewStreamingActiveRef.current) {
+      if (shouldActivelySubscribe && modeRef.current !== 'tcp') {
+        signalingRef.current?.send({
+          type: 'viewer-quality',
+          fullQuality: vcamActiveRef.current,
+        });
+      }
       return;
     }
     previewStreamingActiveRef.current = shouldActivelySubscribe;
@@ -244,7 +257,10 @@ export function ControlPage() {
         if (streamingRef.current) startTcpPreview();
       } else {
         stopTcpPreview();
-        signalingRef.current?.send({ type: 'viewer-join' });
+        signalingRef.current?.send({
+          type: 'viewer-join',
+          fullQuality: vcamActiveRef.current,
+        });
         if (streamingRef.current && modeRef.current === 'auto') {
           scheduleAutoFallback();
         }
@@ -273,25 +289,45 @@ export function ControlPage() {
 
       stopTcpPreview();
       closePreviewPeer();
+      const myGen = offerGenRef.current;
+      const isStale = () => offerGenRef.current !== myGen;
 
-      await acceptIncomingVideoOffer({
-        fromId,
-        sdp,
-        signaling,
-        onPeerCreated: (pc) => {
-          pcRef.current = pc;
-        },
-        getVideoEl: () => videoRef.current,
-        pendingIce: pendingIceRef.current,
-        onIceFailed: () => {
-          setPreviewHasStream(false);
-          if (modeRef.current === 'auto' && previewStreamingActiveRef.current) {
-            startTcpPreview();
-          }
-        },
-      });
+      try {
+        await acceptIncomingVideoOffer({
+          fromId,
+          sdp,
+          signaling,
+          isStale,
+          onPeerCreated: (pc) => {
+            pcRef.current = pc;
+          },
+          getVideoEl: () => videoRef.current,
+          pendingIce: pendingIceRef.current,
+          onTrack: (track) => {
+            activeRtcTrackRef.current = track;
+            clearFallbackTimer();
+            stopTcpPreview();
+            setPreviewHasStream(true);
+            setStreamRevision((prev) => prev + 1);
+          },
+          onIceFailed: () => {
+            if (isStale()) return;
+            activeRtcTrackRef.current = null;
+            setPreviewHasStream(false);
+            if (modeRef.current === 'auto' && previewStreamingActiveRef.current) {
+              startTcpPreview();
+            }
+          },
+        });
 
-      scheduleAutoFallback();
+        if (!isStale()) {
+          scheduleAutoFallback();
+        }
+      } catch {
+        if (!isStale()) {
+          closePreviewPeer();
+        }
+      }
     },
     [closePreviewPeer, scheduleAutoFallback, startTcpPreview, stopTcpPreview],
   );
@@ -307,11 +343,17 @@ export function ControlPage() {
       } else if (nextMode === 'webrtc') {
         stopTcpPreview();
         if (streamingRef.current && previewStreamingActiveRef.current && !pcRef.current) {
-          signalingRef.current?.send({ type: 'viewer-join' });
+          signalingRef.current?.send({
+            type: 'viewer-join',
+            fullQuality: vcamActiveRef.current,
+          });
         }
       } else if (streamingRef.current && previewStreamingActiveRef.current) {
         if (!pcRef.current && !tcpReceiverRef.current) {
-          signalingRef.current?.send({ type: 'viewer-join' });
+          signalingRef.current?.send({
+            type: 'viewer-join',
+            fullQuality: vcamActiveRef.current,
+          });
           scheduleAutoFallback();
         }
       }
@@ -376,7 +418,10 @@ export function ControlPage() {
             if (modeRef.current === 'tcp') {
               startTcpPreview();
             } else if (!wasStreaming && !pcRef.current && !tcpReceiverRef.current) {
-              signaling.send({ type: 'viewer-join' });
+              signaling.send({
+                type: 'viewer-join',
+                fullQuality: vcamActiveRef.current,
+              });
               if (modeRef.current === 'auto') scheduleAutoFallback();
             }
           } else if (!msg.status.streaming) {
@@ -485,7 +530,21 @@ export function ControlPage() {
     (status: VirtualCamStatus) => {
       if (!status.active) return;
       if (!vcamFeederRef.current) {
-        vcamFeederRef.current = new VirtualCamFeeder();
+        vcamFeederRef.current = new VirtualCamFeeder({
+          onServerStopped: () => {
+            vcamActiveRef.current = false;
+            setVcamStatus((prev) => ({
+              ...prev,
+              active: false,
+              receivingLiveFrames: false,
+            }));
+            syncPreviewSubscription();
+          },
+          onFormatChange: (width, height, fps) => {
+            setVcamStatus((prev) => ({ ...prev, width, height, fps }));
+            setVcamPreset(height <= 720 ? '720p' : '1080p');
+          },
+        });
       }
       vcamFeederRef.current.start({
         width: status.width || 1920,
@@ -493,7 +552,7 @@ export function ControlPage() {
         fps: status.fps || 30,
       });
     },
-    [],
+    [syncPreviewSubscription],
   );
 
   const startVirtualCam = useCallback(
@@ -736,7 +795,7 @@ export function ControlPage() {
   const extraZoom = cameraStatus.capabilities.zoom ? 1 : cameraConfig.zoom;
   const autoRotation = cameraStatus.autoRotation ?? 0;
   const videoStyle = buildVideoStyle(visualConfig, extraZoom, false, autoRotation, 'box-16-9');
-  const canvasStyle = buildVideoStyle(visualConfig, extraZoom, false, 0, 'box-16-9');
+  const canvasStyle = buildVideoStyle(visualConfig, extraZoom, false, autoRotation, 'box-16-9');
 
   useEffect(() => {
     if (!vcamStatus.active) return;
@@ -747,6 +806,7 @@ export function ControlPage() {
     if (!vcamStatus.active) return;
     vcamFeederRef.current?.syncSource({
       webrtcActive: previewHasStream,
+      webrtcTrack: activeRtcTrackRef.current,
       tcpActive: !previewHasStream && tcpHasStream,
       videoEl: videoRef.current,
       canvasEl: canvasRef.current,

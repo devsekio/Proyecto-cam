@@ -182,6 +182,14 @@ function initWebGL(w, h) {
     return true;
   }
 
+  if (gl) {
+    try {
+      const lose = gl.getExtension('WEBGL_lose_context');
+      if (lose) lose.loseContext();
+    } catch {}
+    gl = null;
+  }
+
   glCanvas = new OffscreenCanvas(packW, packH);
   gl = glCanvas.getContext('webgl2', {
     alpha: false,
@@ -332,9 +340,15 @@ function openWs(wsUrl) {
     try {
       const msg = JSON.parse(String(ev.data));
       if (msg.type === 'format') {
-        if (typeof msg.width === 'number' && msg.width >= 320) outW = msg.width;
-        if (typeof msg.height === 'number' && msg.height >= 240) outH = msg.height;
+        if (typeof msg.width === 'number' && msg.width >= 320) outW = msg.width & ~3;
+        if (typeof msg.height === 'number' && msg.height >= 240) outH = msg.height & ~1;
         if (typeof msg.fps === 'number' && msg.fps >= 15) targetFps = msg.fps;
+        self.postMessage({ type: 'format', width: outW, height: outH, fps: targetFps });
+      } else if (msg.type === 'stopped') {
+        running = false;
+        stopTrackLoop();
+        closeWs();
+        self.postMessage({ type: 'server-stopped' });
       }
     } catch {}
   };
@@ -478,6 +492,16 @@ export class VirtualCamFeeder {
   private bitmapFallbackTimer: number | null = null;
   private getFallbackElement: (() => HTMLVideoElement | HTMLCanvasElement | null) | null = null;
   private fallbackSkipAutoRot = false;
+  private onServerStopped?: () => void;
+  private onFormatChange?: (width: number, height: number, fps: number) => void;
+
+  constructor(callbacks?: {
+    onServerStopped?: () => void;
+    onFormatChange?: (width: number, height: number, fps: number) => void;
+  }) {
+    this.onServerStopped = callbacks?.onServerStopped;
+    this.onFormatChange = callbacks?.onFormatChange;
+  }
 
   public start(options: { width: number; height: number; fps: number }): void {
     if (!this.worker) {
@@ -486,9 +510,28 @@ export class VirtualCamFeeder {
       this.worker = new Worker(this.workerUrl);
 
       this.worker.onmessage = (ev) => {
-        const msg = ev.data as { type?: string };
+        const msg = ev.data as {
+          type?: string;
+          width?: number;
+          height?: number;
+          fps?: number;
+        };
         if (msg?.type === 'need-bitmap-fallback') {
           this.startBitmapFallbackLoop();
+        } else if (msg?.type === 'server-stopped') {
+          this.running = false;
+          this.currentSourceKind = 'none';
+          this.currentTrackId = null;
+          this.releaseTcpCaptureStream();
+          this.stopBitmapFallbackLoop();
+          this.onServerStopped?.();
+        } else if (
+          msg?.type === 'format' &&
+          typeof msg.width === 'number' &&
+          typeof msg.height === 'number' &&
+          typeof msg.fps === 'number'
+        ) {
+          this.onFormatChange?.(msg.width, msg.height, msg.fps);
         }
       };
     }
@@ -524,6 +567,7 @@ export class VirtualCamFeeder {
 
   public syncSource(params: {
     webrtcActive: boolean;
+    webrtcTrack?: MediaStreamTrack | null;
     tcpActive: boolean;
     videoEl: HTMLVideoElement | null;
     canvasEl: HTMLCanvasElement | null;
@@ -531,31 +575,34 @@ export class VirtualCamFeeder {
   }): void {
     if (!this.running || !this.worker) return;
 
-    if (params.webrtcActive && params.videoEl) {
-      const mediaStream = params.videoEl.srcObject as MediaStream | null;
-      const videoTrack = mediaStream?.getVideoTracks?.()[0] ?? null;
-      if (videoTrack && videoTrack.readyState === 'live') {
-        if (this.currentSourceKind === 'webrtc' && this.currentTrackId === videoTrack.id) {
-          return;
-        }
-        this.releaseTcpCaptureStream();
-        this.stopBitmapFallbackLoop();
-        this.currentSourceKind = 'webrtc';
-        this.currentTrackId = videoTrack.id;
-        this.getFallbackElement = () => params.videoEl;
-        this.fallbackSkipAutoRot = false;
+    const directTrack =
+      params.webrtcTrack && params.webrtcTrack.readyState === 'live'
+        ? params.webrtcTrack
+        : null;
+    const domStream = (params.videoEl?.srcObject as MediaStream | null) ?? null;
+    const videoTrack = directTrack ?? domStream?.getVideoTracks?.()[0] ?? null;
 
-        const cloned = videoTrack.clone();
-        this.worker.postMessage(
-          {
-            type: 'set-track',
-            track: cloned,
-            skipAutoRot: false,
-          },
-          [cloned],
-        );
+    if ((params.webrtcActive || directTrack) && videoTrack && videoTrack.readyState === 'live') {
+      if (this.currentSourceKind === 'webrtc' && this.currentTrackId === videoTrack.id) {
         return;
       }
+      this.releaseTcpCaptureStream();
+      this.stopBitmapFallbackLoop();
+      this.currentSourceKind = 'webrtc';
+      this.currentTrackId = videoTrack.id;
+      this.getFallbackElement = () => params.videoEl;
+      this.fallbackSkipAutoRot = false;
+
+      const cloned = videoTrack.clone();
+      this.worker.postMessage(
+        {
+          type: 'set-track',
+          track: cloned,
+          skipAutoRot: false,
+        },
+        [cloned],
+      );
+      return;
     }
 
     if (params.tcpActive && params.canvasEl && typeof params.canvasEl.captureStream === 'function') {
@@ -571,14 +618,14 @@ export class VirtualCamFeeder {
         this.currentSourceKind = 'tcp';
         this.currentTrackId = canvasTrack.id;
         this.getFallbackElement = () => params.canvasEl;
-        this.fallbackSkipAutoRot = true;
+        this.fallbackSkipAutoRot = false;
 
         const cloned = canvasTrack.clone();
         this.worker.postMessage(
           {
             type: 'set-track',
             track: cloned,
-            skipAutoRot: true,
+            skipAutoRot: false,
           },
           [cloned],
         );

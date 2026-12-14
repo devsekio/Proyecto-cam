@@ -578,6 +578,8 @@ export class TcpStreamReceiver {
   private needsKeyFrame = true;
   private lastKeyFrameReqAt = 0;
   private lastH264Seq = 0;
+  private lastRawPtsUs = -1;
+  private ptsEpochOffsetUs = 0;
   private packetAutoRotation: 0 | 90 | 180 | 270 = 0;
 
   private running = false;
@@ -611,6 +613,8 @@ export class TcpStreamReceiver {
     this.bytesInWindow = 0;
     this.needsKeyFrame = true;
     this.lastH264Seq = 0;
+    this.lastRawPtsUs = -1;
+    this.ptsEpochOffsetUs = 0;
     this.windowStart = performance.now();
     this.openSocket();
 
@@ -701,30 +705,21 @@ export class TcpStreamReceiver {
     const canvas = this.getCanvas();
     if (!canvas) return;
 
-    const swap = autoRot === 90 || autoRot === 270;
-    const outW = swap ? srcH : srcW;
-    const outH = swap ? srcW : srcH;
-
-    if (canvas.width !== outW || canvas.height !== outH) {
-      canvas.width = outW;
-      canvas.height = outH;
+    // Render raw unrotated pixels so GPU CSS / WebGL applies (visual.rotation || autoRotation)
+    // identically to WebRTC without double-rotating when manual rotation is set.
+    if (canvas.width !== srcW || canvas.height !== srcH) {
+      canvas.width = srcW;
+      canvas.height = srcH;
     }
 
     const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
     if (ctx) {
-      if (autoRot === 0) {
-        ctx.drawImage(source, 0, 0);
-      } else {
-        ctx.save();
-        ctx.translate(outW / 2, outH / 2);
-        ctx.rotate((autoRot * Math.PI) / 180);
-        ctx.drawImage(source, -srcW / 2, -srcH / 2);
-        ctx.restore();
-      }
+      ctx.drawImage(source, 0, 0);
     }
 
-    this.lastWidth = outW;
-    this.lastHeight = outH;
+    const swap = autoRot === 90 || autoRot === 270;
+    this.lastWidth = swap ? srcH : srcW;
+    this.lastHeight = swap ? srcW : srcH;
     this.framesInWindow++;
     if (!this.firstFrameFired) {
       this.firstFrameFired = true;
@@ -740,6 +735,8 @@ export class TcpStreamReceiver {
     this.ws = ws;
     this.needsKeyFrame = true;
     this.lastH264Seq = 0;
+    this.lastRawPtsUs = -1;
+    this.ptsEpochOffsetUs = 0;
 
     ws.onmessage = (event) => {
       if (!(event.data instanceof ArrayBuffer) || event.data.byteLength <= 8) return;
@@ -867,9 +864,19 @@ export class TcpStreamReceiver {
 
     try {
       this.lastH264Seq = seq;
+      if (
+        this.lastRawPtsUs >= 0 &&
+        timestampUs < this.lastRawPtsUs &&
+        this.lastRawPtsUs - timestampUs > 0x8000_0000
+      ) {
+        this.ptsEpochOffsetUs += 0x1_0000_0000;
+      }
+      this.lastRawPtsUs = timestampUs;
+      const monotonicPtsUs = this.ptsEpochOffsetUs + timestampUs;
+
       const chunk = new EncodedVideoChunk({
         type: isKey ? 'key' : 'delta',
-        timestamp: timestampUs,
+        timestamp: monotonicPtsUs,
         data: payload,
       });
       this.decoder.decode(chunk);

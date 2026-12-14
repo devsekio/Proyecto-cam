@@ -18,6 +18,8 @@ export interface AcceptOfferOptions {
   getVideoEl: () => HTMLVideoElement | null;
   pendingIce: RTCIceCandidateInit[];
   onIceFailed: () => void;
+  onTrack?: (track: MediaStreamTrack, stream: MediaStream) => void;
+  isStale?: () => boolean;
 }
 
 export async function acceptIncomingVideoOffer({
@@ -28,17 +30,21 @@ export async function acceptIncomingVideoOffer({
   getVideoEl,
   pendingIce,
   onIceFailed,
+  onTrack,
+  isStale,
 }: AcceptOfferOptions): Promise<RTCPeerConnection> {
   const pc = createLocalPeerConnection();
   onPeerCreated(pc);
 
   pc.ontrack = (event) => {
+    if (isStale?.()) return;
     const stream = event.streams[0] || new MediaStream([event.track]);
     const videoEl = getVideoEl();
     if (videoEl) {
       videoEl.srcObject = stream;
       void videoEl.play().catch(() => undefined);
     }
+    onTrack?.(event.track, stream);
   };
 
   pc.oniceconnectionstatechange = () => {
@@ -66,13 +72,25 @@ export async function acceptIncomingVideoOffer({
   };
 
   await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+  if (isStale?.()) {
+    pc.close();
+    return pc;
+  }
   const queued = pendingIce.splice(0, pendingIce.length);
   for (const cand of queued) {
     await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => undefined);
   }
 
   const answer = await pc.createAnswer();
+  if (isStale?.()) {
+    pc.close();
+    return pc;
+  }
   await pc.setLocalDescription(answer);
+  if (isStale?.()) {
+    pc.close();
+    return pc;
+  }
 
   signaling.send({
     type: 'rtc-answer',
