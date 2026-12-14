@@ -220,3 +220,20 @@ export type WsServerMessage =
   | { type: 'rtc-answer'; fromId: string; sdp: RTCSessionDescriptionInit }
   | { type: 'rtc-ice'; fromId: string; candidate: RTCIceCandidateInit }
   | { type: 'pong' };
+
+export type VirtualCamPreset = '1080p' | '720p';
+
+export interface VirtualCamStatus {
+  supported: boolean;
+  driverInstalled: boolean;
+  deviceName: string;
+  active: boolean;
+  starting: boolean;
+  width: number;
+  height: number;
+  fps: number;
+  receivingLiveFrames: boolean;
+  framesWritten: number;
+  error: string | null;
+}
+

@@ -68,20 +68,26 @@ npm start
 
 ---
 
-### 2. Conectar con OBS Studio (Grabación, Streaming y Cámara Virtual)
+### 2. Usar en Discord, Zoom, Google Meet o Teams (Directo en 1 clic, sin abrir OBS)
+1. En el panel de **Proyecto-Cam** (o desde la barra superior), pulsa **"Activar Cámara Virtual en 1 clic"** *(también puedes activar **"Auto-activar"** para que encienda sola cada vez que conectes tu iPhone)*.
+2. Abre **Discord**, **Zoom**, **Google Meet**, **Microsoft Teams** o cualquier otra app y selecciona **`OBS Virtual Camera`** como cámara.
+3. ¡Listo! No necesitas abrir ni configurar OBS Studio. Respeta en tiempo real tu rotación, espejo, zoom y ajustes de color, incluso si minimizas la ventana de Proyecto-Cam.
+
+*(Requisito único en una PC nueva: tener OBS Studio instalado en Windows al menos una vez para que el driver de cámara del sistema esté registrado).*
+
+---
+
+### 3. Conectar con OBS Studio (Grabación, Streaming y Escenas)
 1. En **OBS Studio**, ve al panel **Fuentes** y haz clic en **`+` → Navegador (Browser Source)**.
 2. Configura los siguientes valores:
    - **URL**: `http://localhost:3000/obs`
    - **Ancho**: `1920`
    - **Alto**: `1080`
 3. Acepta. En cuanto OBS se conecte, el panel de control activará el **Modo Ahorro Wi-Fi** (pausando la vista previa duplicada del panel para dedicar el 100% de fluidez a OBS; puedes pulsar *"Ver previa"* temporalmente cuando quieras ajustar el encuadre).
-4. **Para usar en Discord, Zoom, Google Meet o Teams**:
-   - Haz clic en **"Iniciar cámara virtual"** en OBS Studio.
-   - Selecciona **"OBS Virtual Camera"** como cámara en tu aplicación de videollamada.
 
 ---
 
-### 3. Conexión opcional por Cable USB-C (Cero interferencias + Carga continua)
+### 4. Conexión opcional por Cable USB-C (Cero interferencias + Carga continua)
 1. Instala **Dispositivos Apple (Apple Devices)** desde Microsoft Store (o iTunes) para disponer del controlador de red USB de Apple en Windows.
 2. Conecta el iPhone por cable USB-C a la PC y pulsa **"Confiar"** en el teléfono.
 3. En el iPhone, activa **Ajustes → Punto de acceso personal → Permitir a otros conectarse**.

@@ -56,7 +56,7 @@ End If
 ' 5. Abrir directamente en Modo Aplicacion independiente (Brave -> Chrome -> Edge)
 browserExe = FindAppBrowser()
 If browserExe <> "" Then
-  shell.Run """" & browserExe & """ --app=" & appUrl & " --window-size=1180,780", 1, False
+  shell.Run """" & browserExe & """ --app=" & appUrl & " --window-size=1180,820 --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows", 1, False
 Else
   shell.Run appUrl, 1, False
 End If

@@ -21,8 +21,10 @@ import {
   RotateCw,
   Sliders,
   Smartphone,
+  Sparkles,
   Usb,
   Video,
+  VideoOff,
   Wifi,
 } from 'lucide-react';
 import {
@@ -36,9 +38,12 @@ import {
   type QualityPreset,
   type StreamStats,
   type TransportMode,
+  type VirtualCamPreset,
+  type VirtualCamStatus,
   type VisualConfig,
   type WsServerMessage,
 } from '@shared/protocol';
+import { VirtualCamFeeder } from '../vcam/virtualCamFeeder';
 import { SignalingClient } from '../webrtc/signalingClient';
 import {
   acceptIncomingVideoOffer,
@@ -49,6 +54,8 @@ import {
 import { TcpStreamReceiver } from '../webrtc/tcpStream';
 
 const AUTO_FALLBACK_TIMEOUT_MS = 3500;
+const VCAM_AUTO_STORAGE_KEY = 'proyectoCam.vcamAutoStart';
+const VCAM_PRESET_STORAGE_KEY = 'proyectoCam.vcamPreset';
 
 type UiStage = 'welcome' | 'qr' | 'panel';
 
@@ -75,10 +82,43 @@ export function ControlPage() {
   const forceSimultaneousRef = useRef(false);
   const tabVisibleRef = useRef(document.visibilityState === 'visible');
   const previewStreamingActiveRef = useRef(false);
+  const vcamActiveRef = useRef(false);
+  const vcamFeederRef = useRef<VirtualCamFeeder | null>(null);
+  const vcamAutoTriggeredRef = useRef(false);
 
   const [uiStage, setUiStage] = useState<UiStage>('welcome');
   const [showQrDrawer, setShowQrDrawer] = useState(false);
   const [appClosed, setAppClosed] = useState(false);
+
+  const [vcamStatus, setVcamStatus] = useState<VirtualCamStatus>({
+    supported: true,
+    driverInstalled: true,
+    deviceName: 'OBS Virtual Camera',
+    active: false,
+    starting: false,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    receivingLiveFrames: false,
+    framesWritten: 0,
+    error: null,
+  });
+  const [vcamBusy, setVcamBusy] = useState(false);
+  const [vcamAutoStart, setVcamAutoStart] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(VCAM_AUTO_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [vcamPreset, setVcamPreset] = useState<VirtualCamPreset>(() => {
+    try {
+      return window.localStorage.getItem(VCAM_PRESET_STORAGE_KEY) === '720p' ? '720p' : '1080p';
+    } catch {
+      return '1080p';
+    }
+  });
+  const [streamRevision, setStreamRevision] = useState(0);
 
   const [previewEnabled, setPreviewEnabled] = useState(true);
   const [autoPausedForObs, setAutoPausedForObs] = useState(false);
@@ -188,7 +228,8 @@ export function ControlPage() {
     const pausedBecauseObs =
       obsActive && userWantsPreviewRef.current && !forceSimultaneousRef.current;
     const shouldBeEnabledInUi = userWantsPreviewRef.current && !pausedBecauseObs;
-    const shouldActivelySubscribe = shouldBeEnabledInUi && tabVisibleRef.current;
+    const shouldActivelySubscribe =
+      (shouldBeEnabledInUi && tabVisibleRef.current) || vcamActiveRef.current;
 
     setAutoPausedForObs(pausedBecauseObs);
     setPreviewEnabled(shouldBeEnabledInUi);
@@ -440,7 +481,163 @@ export function ControlPage() {
     syncPreviewSubscription();
   };
 
+  const ensureFeederRunning = useCallback(
+    (status: VirtualCamStatus) => {
+      if (!status.active) return;
+      if (!vcamFeederRef.current) {
+        vcamFeederRef.current = new VirtualCamFeeder();
+      }
+      vcamFeederRef.current.start({
+        width: status.width || 1920,
+        height: status.height || 1080,
+        fps: status.fps || 30,
+      });
+    },
+    [],
+  );
+
+  const startVirtualCam = useCallback(
+    async (presetOverride?: VirtualCamPreset) => {
+      const targetPreset = presetOverride ?? vcamPreset;
+      const width = targetPreset === '720p' ? 1280 : 1920;
+      const height = targetPreset === '720p' ? 720 : 1080;
+      const targetFps = QUALITY_PRESETS[cameraConfig.preset]?.fps === 60 ? 60 : 30;
+
+      setVcamBusy(true);
+      try {
+        const res = await fetch('/api/vcam/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ width, height, fps: targetFps }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as VirtualCamStatus;
+          vcamActiveRef.current = data.active;
+          setVcamStatus(data);
+          syncPreviewSubscription();
+          if (data.active) {
+            ensureFeederRunning(data);
+          } else {
+            vcamFeederRef.current?.stop();
+          }
+        }
+      } catch {
+        setVcamStatus((prev) => ({
+          ...prev,
+          error: 'No se pudo conectar con el servicio local de Cámara Virtual.',
+        }));
+      } finally {
+        setVcamBusy(false);
+      }
+    },
+    [cameraConfig.preset, ensureFeederRunning, syncPreviewSubscription, vcamPreset],
+  );
+
+  const stopVirtualCam = useCallback(async () => {
+    setVcamBusy(true);
+    try {
+      vcamFeederRef.current?.stop();
+      const res = await fetch('/api/vcam/stop', { method: 'POST' });
+      if (res.ok) {
+        const data = (await res.json()) as VirtualCamStatus;
+        vcamActiveRef.current = data.active;
+        setVcamStatus(data);
+      } else {
+        vcamActiveRef.current = false;
+        setVcamStatus((prev) => ({ ...prev, active: false }));
+      }
+    } catch {
+      vcamActiveRef.current = false;
+      setVcamStatus((prev) => ({ ...prev, active: false }));
+    } finally {
+      syncPreviewSubscription();
+      setVcamBusy(false);
+    }
+  }, [syncPreviewSubscription]);
+
+  const toggleVirtualCam = useCallback(() => {
+    if (vcamBusy) return;
+    if (vcamStatus.active) {
+      void stopVirtualCam();
+    } else {
+      void startVirtualCam();
+    }
+  }, [startVirtualCam, stopVirtualCam, vcamBusy, vcamStatus.active]);
+
+  const toggleVcamAutoStart = () => {
+    const next = !vcamAutoStart;
+    setVcamAutoStart(next);
+    try {
+      window.localStorage.setItem(VCAM_AUTO_STORAGE_KEY, next ? '1' : '0');
+    } catch {
+      // Ignore storage error
+    }
+    if (next && cameraStatus.streaming && !vcamStatus.active && !vcamBusy) {
+      vcamAutoTriggeredRef.current = true;
+      void startVirtualCam();
+    }
+  };
+
+  const changeVcamPreset = (nextPreset: VirtualCamPreset) => {
+    setVcamPreset(nextPreset);
+    try {
+      window.localStorage.setItem(VCAM_PRESET_STORAGE_KEY, nextPreset);
+    } catch {
+      // Ignore storage error
+    }
+    if (vcamStatus.active && !vcamBusy) {
+      void startVirtualCam(nextPreset);
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/vcam/status')
+      .then((res) => (res.ok ? (res.json() as Promise<VirtualCamStatus>) : null))
+      .then((data) => {
+        if (!data || cancelled) return;
+        vcamActiveRef.current = data.active;
+        setVcamStatus(data);
+        if (data.active) {
+          syncPreviewSubscription();
+          ensureFeederRunning(data);
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      cancelled = true;
+      vcamFeederRef.current?.stop();
+    };
+  }, [ensureFeederRunning, syncPreviewSubscription]);
+
+  useEffect(() => {
+    if (
+      vcamAutoStart &&
+      cameraStatus.streaming &&
+      vcamStatus.driverInstalled &&
+      !vcamStatus.active &&
+      !vcamBusy &&
+      !vcamAutoTriggeredRef.current
+    ) {
+      vcamAutoTriggeredRef.current = true;
+      void startVirtualCam();
+    }
+    if (!cameraStatus.connected && !cameraStatus.streaming) {
+      vcamAutoTriggeredRef.current = false;
+    }
+  }, [
+    cameraStatus.connected,
+    cameraStatus.streaming,
+    startVirtualCam,
+    vcamAutoStart,
+    vcamBusy,
+    vcamStatus.active,
+    vcamStatus.driverInstalled,
+  ]);
+
   const shutdownApp = async () => {
+    vcamFeederRef.current?.stop();
     try {
       await fetch('/api/shutdown', { method: 'POST' });
     } catch {
@@ -541,6 +738,28 @@ export function ControlPage() {
   const videoStyle = buildVideoStyle(visualConfig, extraZoom, false, autoRotation, 'box-16-9');
   const canvasStyle = buildVideoStyle(visualConfig, extraZoom, false, 0, 'box-16-9');
 
+  useEffect(() => {
+    if (!vcamStatus.active) return;
+    vcamFeederRef.current?.updateVisual(visualConfig, autoRotation, extraZoom);
+  }, [autoRotation, extraZoom, vcamStatus.active, visualConfig]);
+
+  useEffect(() => {
+    if (!vcamStatus.active) return;
+    vcamFeederRef.current?.syncSource({
+      webrtcActive: previewHasStream,
+      tcpActive: !previewHasStream && tcpHasStream,
+      videoEl: videoRef.current,
+      canvasEl: canvasRef.current,
+      fps: QUALITY_PRESETS[cameraConfig.preset]?.fps ?? 30,
+    });
+  }, [
+    cameraConfig.preset,
+    previewHasStream,
+    streamRevision,
+    tcpHasStream,
+    vcamStatus.active,
+  ]);
+
   if (appClosed) {
     return (
       <div className="dashboard">
@@ -593,6 +812,24 @@ export function ControlPage() {
             <Monitor size={13} />
             OBS: {obsCount > 0 ? 'Conectado' : 'Sin abrir'}
           </span>
+
+          <button
+            className={`btn btn-sm ${vcamStatus.active ? 'btn-vcam-live' : ''}`}
+            onClick={toggleVirtualCam}
+            disabled={vcamBusy}
+            title={
+              vcamStatus.active
+                ? `Transmitiendo a "${vcamStatus.deviceName}" (${vcamStatus.width}×${vcamStatus.height}) para Discord, Zoom, Meet y Teams. Clic para detener.`
+                : 'Activar Cámara Virtual en 1 clic para Discord, Zoom, Google Meet y Teams (sin abrir OBS)'
+            }
+          >
+            <span className={`dot ${vcamStatus.active ? 'live' : ''}`} />
+            {vcamBusy
+              ? 'Cámara Virtual...'
+              : vcamStatus.active
+                ? 'Cámara Virtual: Activa'
+                : 'Cámara Virtual'}
+          </button>
 
           {uiStage === 'panel' && (
             <>
@@ -667,6 +904,18 @@ export function ControlPage() {
                 <Monitor size={13} />
                 {obsCount > 0 ? 'OBS listo y conectado' : 'OBS opcional'}
               </span>
+              <button
+                type="button"
+                className={`badge badge-clickable ${vcamStatus.active ? 'usb' : ''}`}
+                onClick={toggleVirtualCam}
+                disabled={vcamBusy}
+                title="Activar o desactivar Cámara Virtual directa para Discord, Zoom y Meet"
+              >
+                <Video size={13} />
+                {vcamStatus.active
+                  ? 'Discord / Zoom / Meet: Activa'
+                  : 'Discord / Zoom / Meet en 1 clic'}
+              </button>
             </div>
 
             <button
@@ -909,6 +1158,7 @@ export function ControlPage() {
                   clearFallbackTimer();
                   stopTcpPreview();
                   setPreviewHasStream(true);
+                  setStreamRevision((prev) => prev + 1);
                 }}
                 style={{
                   ...videoStyle,
@@ -944,8 +1194,12 @@ export function ControlPage() {
                     </>
                   ) : !previewEnabled ? (
                     <>
-                      <Smartphone size={32} color="#64748b" />
-                      <strong>Vista previa pausada (menor carga Wi-Fi y celular)</strong>
+                      <Smartphone size={32} color={vcamStatus.active ? '#22c55e' : '#64748b'} />
+                      <strong>
+                        {vcamStatus.active
+                          ? 'Vista previa oculta aquí (Cámara Virtual sigue activa en Discord / Zoom / Meet)'
+                          : 'Vista previa pausada (menor carga Wi-Fi y celular)'}
+                      </strong>
                     </>
                   ) : cameraStatus.streaming ? (
                     <>
@@ -1006,6 +1260,79 @@ export function ControlPage() {
 
         {/* Right: Streamlined Quality & Eco Controls */}
         <div className="stack">
+          <section className={`card vcam-card ${vcamStatus.active ? 'vcam-card-active' : ''}`}>
+            <div className="card-header" style={{ marginBottom: 10 }}>
+              <h2 className="card-title">
+                <Video size={17} color={vcamStatus.active ? '#22c55e' : '#38bdf8'} />
+                Discord, Zoom, Meet y más
+              </h2>
+              <button
+                className={`btn btn-sm ${vcamAutoStart ? 'active' : ''}`}
+                onClick={toggleVcamAutoStart}
+                title="Enciende automáticamente la Cámara Virtual apenas se conecte tu iPhone"
+              >
+                <Sparkles size={13} />
+                Auto-activar
+              </button>
+            </div>
+
+            <div className="vcam-actions-row">
+              <button
+                className={`btn ${vcamStatus.active ? 'btn-vcam-live' : 'primary'} vcam-main-btn`}
+                onClick={toggleVirtualCam}
+                disabled={vcamBusy}
+              >
+                {vcamStatus.active ? <VideoOff size={16} /> : <Video size={16} />}
+                {vcamBusy
+                  ? 'Iniciando Cámara Virtual...'
+                  : vcamStatus.active
+                    ? 'Cámara Virtual activa · Detener'
+                    : 'Activar Cámara Virtual en 1 clic'}
+              </button>
+
+              <div className="vcam-res-toggle" title="Resolución de salida para videollamadas">
+                <button
+                  className={`btn btn-sm ${vcamPreset === '1080p' ? 'active' : ''}`}
+                  onClick={() => changeVcamPreset('1080p')}
+                  disabled={vcamBusy}
+                >
+                  1080p
+                </button>
+                <button
+                  className={`btn btn-sm ${vcamPreset === '720p' ? 'active' : ''}`}
+                  onClick={() => changeVcamPreset('720p')}
+                  disabled={vcamBusy}
+                >
+                  720p
+                </button>
+              </div>
+            </div>
+
+            {vcamStatus.error ? (
+              <div className="vcam-notice vcam-notice-err">{vcamStatus.error}</div>
+            ) : vcamStatus.active ? (
+              <div className="vcam-notice vcam-notice-live">
+                <div>
+                  Lista sin abrir OBS ({vcamStatus.width}×{vcamStatus.height}): elige{' '}
+                  <strong>{vcamStatus.deviceName}</strong> en Discord, Zoom, Google Meet o Teams.
+                </div>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => void copyText('vcam-name', vcamStatus.deviceName)}
+                  title="Copiar nombre de la cámara"
+                >
+                  {copiedKey === 'vcam-name' ? <Check size={13} /> : <Copy size={13} />}
+                </button>
+              </div>
+            ) : (
+              <p className="vcam-hint">
+                Usa tu iPhone directo como webcam en cualquier app sin abrir ni configurar OBS
+                Studio. Respeta tu rotación, espejo, zoom y color incluso con esta ventana
+                minimizada.
+              </p>
+            )}
+          </section>
+
           <section className="card">
             <div className="card-header">
               <h2 className="card-title">

@@ -8,7 +8,8 @@
     "dev": "tsx watch server/index.ts --dev",
     "build:web": "vite build",
     "build:server": "tsc -p tsconfig.server.json",
-    "build": "npm run build:web && npm run build:server",
+    "build:vcam": "node scripts/build-vcam.mjs",
+    "build": "npm run build:web && npm run build:server && npm run build:vcam",
     "start": "node dist/server/index.js",
     "app": "wscript Proyecto-Cam.vbs",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit"

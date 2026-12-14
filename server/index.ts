@@ -10,6 +10,7 @@ import { ensureLocalCerts, getRootDir } from './certs.js';
 import { getNetworkInterfacesWithQR } from './network.js';
 import { SignalingHub } from './signaling.js';
 import { StreamRelay } from './streamRelay.js';
+import { VirtualCamManager } from './virtualCam.js';
 
 const HTTP_PORT = Number(process.env.HTTP_PORT || 3000);
 const HTTPS_PORT = Number(process.env.HTTPS_PORT || 3443);
@@ -107,6 +108,41 @@ async function start(): Promise<void> {
     setTimeout(() => shutdown(), 150);
   });
 
+  // Local Virtual Camera bridge (/api/vcam/* and /vcam WebSocket) for Discord, Zoom, Meet, Teams
+  const vcamWss = new WebSocketServer({ noServer: true, maxPayload: 12 * 1024 * 1024 });
+  const virtualCam = new VirtualCamManager(vcamWss);
+
+  app.get('/api/vcam/status', (req, res) => {
+    if (!virtualCam.isLocalRequest(req)) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    res.json(virtualCam.getStatus());
+  });
+
+  app.post('/api/vcam/start', async (req, res) => {
+    if (!virtualCam.isLocalRequest(req)) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    const body = (req.body ?? {}) as { width?: number; height?: number; fps?: number };
+    const status = await virtualCam.start({
+      width: typeof body.width === 'number' ? body.width : undefined,
+      height: typeof body.height === 'number' ? body.height : undefined,
+      fps: typeof body.fps === 'number' ? body.fps : undefined,
+    });
+    res.json(status);
+  });
+
+  app.post('/api/vcam/stop', async (req, res) => {
+    if (!virtualCam.isLocalRequest(req)) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    const status = await virtualCam.stop();
+    res.json(status);
+  });
+
   // Frontend serving: static built bundle OR Vite dev middleware
   if (USE_PROD_STATIC && fs.existsSync(path.join(DIST_WEB_DIR, 'index.html'))) {
     app.use(express.static(DIST_WEB_DIR));
@@ -129,7 +165,7 @@ async function start(): Promise<void> {
     app.use(vite.middlewares);
   }
 
-  // WebSocket signaling (/ws) and local TCP video relay (/stream) shared across HTTP and HTTPS
+  // WebSocket signaling (/ws), local TCP video relay (/stream), and local Virtual Camera bridge (/vcam)
   const wss = new WebSocketServer({ noServer: true });
   const hub = new SignalingHub(wss);
 
@@ -151,6 +187,12 @@ async function start(): Promise<void> {
       if (urlPath === '/stream') {
         streamWss.handleUpgrade(req, socket, head, (ws) => {
           streamWss.emit('connection', ws, req);
+        });
+        return;
+      }
+      if (urlPath === '/vcam') {
+        vcamWss.handleUpgrade(req, socket, head, (ws) => {
+          vcamWss.emit('connection', ws, req);
         });
       }
     });
@@ -193,8 +235,10 @@ async function start(): Promise<void> {
   console.log('============================================================\n');
 
   const shutdown = () => {
+    virtualCam.dispose();
     hub.dispose();
     streamRelay.dispose();
+    vcamWss.close();
     wss.close();
     streamWss.close();
     httpServer.close();
