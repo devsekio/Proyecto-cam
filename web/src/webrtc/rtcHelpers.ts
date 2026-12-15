@@ -322,18 +322,20 @@ export function buildVideoStyle(
     } else {
       transforms.push('translate(-50%, -50%)');
     }
+    if (scaleX !== 1 || scaleY !== 1 || totalZoom !== 1) {
+      transforms.push(`scale(${scaleX * totalZoom}, ${scaleY * totalZoom})`);
+    }
     transforms.push(`rotate(${effectiveRotation}deg)`);
   } else {
     if (visual.panX !== 0 || visual.panY !== 0) {
       transforms.push(`translate(${visual.panX}%, ${visual.panY}%)`);
     }
+    if (scaleX !== 1 || scaleY !== 1 || totalZoom !== 1) {
+      transforms.push(`scale(${scaleX * totalZoom}, ${scaleY * totalZoom})`);
+    }
     if (effectiveRotation !== 0) {
       transforms.push(`rotate(${effectiveRotation}deg)`);
     }
-  }
-
-  if (scaleX !== 1 || scaleY !== 1 || totalZoom !== 1) {
-    transforms.push(`scale(${scaleX * totalZoom}, ${scaleY * totalZoom})`);
   }
 
   const hasColorFilter =

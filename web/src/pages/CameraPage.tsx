@@ -31,6 +31,37 @@ interface ManagedPeer {
 const AUTO_ECO_INITIAL_MS = 12_000;
 const AUTO_ECO_REWAKE_MS = 15_000;
 
+function isAppleTouchDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/iPad|iPhone|iPod/i.test(ua)) return true;
+  return navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1;
+}
+
+function readUiOrientationAngle(): 0 | 90 | 180 | 270 {
+  const orientType = screen.orientation?.type;
+  if (orientType === 'portrait-primary') return 0;
+  if (orientType === 'portrait-secondary') return 180;
+  if (orientType === 'landscape-primary') return 90;
+  if (orientType === 'landscape-secondary') return 270;
+
+  const winOrient = (window as Window & { orientation?: number }).orientation;
+  if (typeof winOrient === 'number' && Number.isFinite(winOrient)) {
+    const norm = (((Math.round(winOrient / 90) * 90) % 360) + 360) % 360;
+    if (norm === 90 || norm === 180 || norm === 270) return norm;
+    return 0;
+  }
+
+  const scrAngle = screen.orientation?.angle;
+  if (typeof scrAngle === 'number' && Number.isFinite(scrAngle)) {
+    const norm = (((Math.round(scrAngle / 90) * 90) % 360) + 360) % 360;
+    if (norm === 90 || norm === 180 || norm === 270) return norm;
+    return 0;
+  }
+
+  return window.innerWidth > window.innerHeight ? 90 : 0;
+}
+
 function readTrackCapabilities(track?: MediaStreamTrack | null): CameraCapabilities {
   const rawCaps = (track && typeof track.getCapabilities === 'function'
     ? track.getCapabilities()
@@ -68,6 +99,8 @@ export function CameraPage() {
   const lastLatencyReportRef = useRef(0);
   const tcpLatencyRef = useRef<number | null>(null);
   const autoRotationRef = useRef<0 | 90 | 180 | 270>(0);
+  const physicalAngleRef = useRef<0 | 90 | 180 | 270>(0);
+  const hasGravitySampleRef = useRef(false);
 
   // Serialization guards to prevent iOS AVCaptureSession stalls when controls change rapidly
   const cachedCapabilitiesRef = useRef<CameraCapabilities>({
@@ -146,18 +179,53 @@ export function CameraPage() {
       const track = streamRef.current?.getVideoTracks()[0];
       const settings = track?.getSettings?.() ?? {};
 
-      const rawW = Number(
-        settings.width || videoRef.current?.videoWidth || rawTrackSizeRef.current.width || 0,
-      );
-      const rawH = Number(
-        settings.height || videoRef.current?.videoHeight || rawTrackSizeRef.current.height || 0,
-      );
+      const vidW = videoRef.current?.videoWidth || 0;
+      const vidH = videoRef.current?.videoHeight || 0;
+      const rawW = Number(vidW || settings.width || rawTrackSizeRef.current.width || 0);
+      const rawH = Number(vidH || settings.height || rawTrackSizeRef.current.height || 0);
       const fps = Math.round(Number(settings.frameRate || rawTrackSizeRef.current.fps || 0));
       if (rawW > 0 && rawH > 0) {
         rawTrackSizeRef.current = { width: rawW, height: rawH, fps };
       }
 
-      const effectiveAutoRot = rawW > 0 && rawW < rawH ? autoRotationRef.current : 0;
+      const facing = configRef.current.facingMode;
+      const uiAngle = readUiOrientationAngle();
+      let streamBaseAngle: 0 | 90 | 180 | 270 = uiAngle;
+      if (rawW > 0 && rawH > 0) {
+        if (rawW < rawH) {
+          streamBaseAngle = uiAngle === 180 ? 180 : 0;
+        } else if (uiAngle === 90 || uiAngle === 270) {
+          streamBaseAngle = uiAngle;
+        } else if (
+          hasGravitySampleRef.current &&
+          (physicalAngleRef.current === 90 || physicalAngleRef.current === 270)
+        ) {
+          streamBaseAngle = physicalAngleRef.current;
+        } else {
+          streamBaseAngle = 90;
+        }
+      }
+
+      const physicalAngle = hasGravitySampleRef.current
+        ? physicalAngleRef.current
+        : streamBaseAngle;
+      const tiltCcw = (((physicalAngle - streamBaseAngle) % 360) + 360) % 360;
+      const effectiveAutoRot: 0 | 90 | 180 | 270 =
+        facing === 'user'
+          ? (tiltCcw as 0 | 90 | 180 | 270)
+          : (((360 - tiltCcw) % 360) as 0 | 90 | 180 | 270);
+
+      autoRotationRef.current = effectiveAutoRot;
+      const fallbackSensorRot: 0 | 90 | 180 | 270 =
+        rawW > 0 && rawW < rawH
+          ? facing === 'user'
+            ? 270
+            : 90
+          : streamBaseAngle === 270
+            ? 180
+            : 0;
+      tcpSenderRef.current?.setAutoRotation(effectiveAutoRot, fallbackSensorRot);
+
       const swap = effectiveAutoRot === 90 || effectiveAutoRot === 270;
       const width = swap ? rawH : rawW;
       const height = swap ? rawW : rawH;
@@ -460,8 +528,8 @@ export function CameraPage() {
       setStarting(true);
       setError(null);
 
-      // Request iOS motion permission once inside user tap
-      if (!motionPermRequestedRef.current) {
+      // Request iOS motion permission inside user tap so physical phone orientation works even with Portrait Lock ON
+      if (!motionPermRequestedRef.current || !hasGravitySampleRef.current) {
         motionPermRequestedRef.current = true;
         try {
           const dme = DeviceMotionEvent as unknown as {
@@ -783,50 +851,101 @@ export function CameraPage() {
       }
     };
 
-    const sampleGravityOnce = (event: DeviceMotionEvent) => {
+    const gravitySign = isAppleTouchDevice() ? -1 : 1;
+    let lastMotionEvalMs = 0;
+    let pendingCandidateAngle: 0 | 90 | 180 | 270 | null = null;
+    let pendingCandidateHits = 0;
+
+    const onDeviceMotion = (event: DeviceMotionEvent) => {
+      const now = performance.now();
+      if (hasGravitySampleRef.current && now - lastMotionEvalMs < 180) return;
       const acc = event.accelerationIncludingGravity;
       if (!acc || typeof acc.x !== 'number' || typeof acc.y !== 'number') return;
+      lastMotionEvalMs = now;
 
-      const ax = acc.x;
-      const ay = acc.y;
-      let nextRot: 0 | 90 | 180 | 270 | null = null;
-
-      if (Math.abs(ax) > 6.5 && Math.abs(ay) < 4.5) {
-        nextRot = ax < 0 ? 270 : 90;
-      } else if (Math.abs(ay) > 6.5 && Math.abs(ax) < 4.5) {
-        nextRot = 0;
+      // Normalize to skyward UP vector in device-fixed portrait frame (+X right edge, +Y top edge)
+      const upX = gravitySign * acc.x;
+      const upY = gravitySign * acc.y;
+      const planarMag = Math.hypot(upX, upY);
+      if (planarMag < 3.2) {
+        // Phone is lying nearly flat on a desk; preserve current orientation without jitter
+        return;
       }
 
-      if (nextRot !== null && nextRot !== autoRotationRef.current) {
-        autoRotationRef.current = nextRot;
-        tcpSenderRef.current?.setAutoRotation(nextRot);
-        reportStatus();
+      const absX = Math.abs(upX);
+      const absY = Math.abs(upY);
+      const major = Math.max(absX, absY);
+      const minor = Math.min(absX, absY);
+      if (hasGravitySampleRef.current && major < minor * 1.3) {
+        // Hysteresis deadzone near 45° diagonals
+        return;
+      }
+
+      let candidate: 0 | 90 | 180 | 270;
+      if (absX > absY) {
+        // upX > 0: right edge points UP -> top of phone points LEFT (90° CCW)
+        // upX < 0: left edge points UP  -> top of phone points RIGHT (270° CCW)
+        candidate = upX > 0 ? 90 : 270;
+      } else {
+        // upY >= 0: top edge points UP (vertical upright, 0°)
+        // upY < 0:  bottom edge points UP (vertical upside-down, 180°)
+        candidate = upY >= 0 ? 0 : 180;
+      }
+
+      if (!hasGravitySampleRef.current) {
+        hasGravitySampleRef.current = true;
+        physicalAngleRef.current = candidate;
+        pendingCandidateAngle = null;
+        pendingCandidateHits = 0;
+        if (streamingRef.current) {
+          reportStatus();
+        }
+        return;
+      }
+
+      if (candidate === physicalAngleRef.current) {
+        pendingCandidateAngle = null;
+        pendingCandidateHits = 0;
+        return;
+      }
+
+      if (pendingCandidateAngle === candidate) {
+        pendingCandidateHits++;
+      } else {
+        pendingCandidateAngle = candidate;
+        pendingCandidateHits = 1;
+      }
+
+      if (pendingCandidateHits >= 2) {
+        physicalAngleRef.current = candidate;
+        pendingCandidateAngle = null;
+        pendingCandidateHits = 0;
+        if (streamingRef.current) {
+          reportStatus();
+        }
       }
     };
-
-    const tiltPollTimer = window.setInterval(() => {
-      if (!streamingRef.current || oledBlackoutRef.current) return;
-      window.addEventListener('devicemotion', sampleGravityOnce, { once: true });
-    }, 2500);
 
     let orientTimer: number | null = null;
     const onOrientationChange = () => {
       if (!streamRef.current) return;
+      reportStatus();
       if (orientTimer !== null) window.clearTimeout(orientTimer);
       orientTimer = window.setTimeout(() => {
         if (!streamRef.current) return;
         const viewportLandscape = window.innerWidth > window.innerHeight;
-        const rawW = rawTrackSizeRef.current.width;
-        const rawH = rawTrackSizeRef.current.height;
-        if (rawW > 0 && viewportLandscape && rawW < rawH) {
+        const curW = videoRef.current?.videoWidth || rawTrackSizeRef.current.width;
+        const curH = videoRef.current?.videoHeight || rawTrackSizeRef.current.height;
+        if (curW > 0 && curH > 0 && viewportLandscape !== curW > curH) {
           void startCapture(configRef.current);
         } else {
           reportStatus();
         }
-      }, 280);
+      }, 320);
     };
 
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('devicemotion', onDeviceMotion, { passive: true });
     window.addEventListener('orientationchange', onOrientationChange);
     screen.orientation?.addEventListener?.('change', onOrientationChange);
 
@@ -835,8 +954,7 @@ export function CameraPage() {
       if (bitrateDebounceRef.current !== null) {
         window.clearTimeout(bitrateDebounceRef.current);
       }
-      window.clearInterval(tiltPollTimer);
-      window.removeEventListener('devicemotion', sampleGravityOnce);
+      window.removeEventListener('devicemotion', onDeviceMotion);
       if (orientTimer !== null) window.clearTimeout(orientTimer);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('orientationchange', onOrientationChange);

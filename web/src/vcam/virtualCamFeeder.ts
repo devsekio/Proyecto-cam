@@ -28,15 +28,20 @@ uniform vec3 u_bcs; // brightness, contrast, saturation
 out vec4 fragColor;
 
 vec3 sampleStageRgb(float stageX, float stageY) {
-  float nx = (stageX / u_outSize.x) - 0.5;
-  float ny = (stageY / u_outSize.y) - 0.5;
+  float mirrorX = u_scale.x < 0.0 ? -1.0 : 1.0;
+  float mirrorY = u_scale.y < 0.0 ? -1.0 : 1.0;
+  float zoomX = max(1.0, abs(u_scale.x));
+  float zoomY = max(1.0, abs(u_scale.y));
+
+  float nx = ((stageX / u_outSize.x) - 0.5) * mirrorX;
+  float ny = ((stageY / u_outSize.y) - 0.5) * mirrorY;
 
   bool quarter = (u_rot == 90 || u_rot == 270);
   float boxW = quarter ? u_outSize.y : u_outSize.x;
   float boxH = quarter ? u_outSize.x : u_outSize.y;
 
-  float px = nx * u_outSize.x - (u_pan.x * 0.01) * boxW;
-  float py = ny * u_outSize.y - (u_pan.y * 0.01) * boxH;
+  float px = (nx * u_outSize.x) / zoomX - (u_pan.x * 0.01) * boxW;
+  float py = (ny * u_outSize.y) / zoomY - (u_pan.y * 0.01) * boxH;
 
   float ux = px;
   float uy = py;
@@ -51,8 +56,8 @@ vec3 sampleStageRgb(float stageX, float stageY) {
     uy = px;
   }
 
-  float bx = (ux / boxW) / u_scale.x;
-  float by = (uy / boxH) / u_scale.y;
+  float bx = ux / boxW;
+  float by = uy / boxH;
 
   float srcAspect = u_srcSize.x / max(1.0, u_srcSize.y);
   float boxAspect = boxW / max(1.0, boxH);
@@ -140,6 +145,7 @@ let ws = null;
 let wsReady = false;
 let running = false;
 let track = null;
+let activeReader = null;
 let loopToken = 0;
 let inFlight = 0;
 let lastAckAt = 0;
@@ -168,6 +174,10 @@ let glCanvas = null;
 let gl = null;
 let glProg = null;
 let glTex = null;
+let glFbo = null;
+let glRbo = null;
+let glPackW = 0;
+let glPackH = 0;
 let glVao = null;
 let uniforms = null;
 let nv12Buf = null;
@@ -175,7 +185,7 @@ let nv12Buf = null;
 function initWebGL(w, h) {
   const packW = Math.floor(w / 4);
   const packH = Math.floor((h * 3) / 2);
-  if (gl && glCanvas && glCanvas.width === packW && glCanvas.height === packH) {
+  if (gl && glPackW === packW && glPackH === packH) {
     if (!nv12Buf || nv12Buf.byteLength !== packW * packH * 4) {
       nv12Buf = new Uint8Array(packW * packH * 4);
     }
@@ -188,11 +198,19 @@ function initWebGL(w, h) {
       if (lose) lose.loseContext();
     } catch {}
     gl = null;
+    glFbo = null;
+    glRbo = null;
+    glPackW = 0;
+    glPackH = 0;
   }
 
   glCanvas = new OffscreenCanvas(packW, packH);
+  // CRITICAL: alpha MUST be true (and we bind an explicit RGBA8 FBO) because each output pixel packs
+  // 4 raw NV12 bytes: (Y0, Y1, Y2, Y3) in luma rows and (U0, V0, U1, V1) in chroma rows.
+  // With alpha:false (RGB8), WebGL discards the 4th byte and readPixels returns 255 for Y3 and V1 (Cr),
+  // causing bright pink/red vertical stripes every 4 pixels!
   gl = glCanvas.getContext('webgl2', {
-    alpha: false,
+    alpha: true,
     depth: false,
     stencil: false,
     antialias: false,
@@ -201,6 +219,11 @@ function initWebGL(w, h) {
     powerPreference: 'high-performance',
   });
   if (!gl) return false;
+
+  gl.disable(gl.DITHER);
+  gl.disable(gl.BLEND);
+  gl.disable(gl.DEPTH_TEST);
+  gl.colorMask(true, true, true, true);
 
   const compile = (type, src) => {
     const sh = gl.createShader(type);
@@ -238,6 +261,23 @@ function initWebGL(w, h) {
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
   gl.pixelStorei(gl.PACK_ALIGNMENT, 4);
 
+  const rbo = gl.createRenderbuffer();
+  const fbo = gl.createFramebuffer();
+  if (rbo && fbo) {
+    gl.bindRenderbuffer(gl.RENDERBUFFER, rbo);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, packW, packH);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rbo);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) {
+      glRbo = rbo;
+      glFbo = fbo;
+    } else {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.deleteFramebuffer(fbo);
+      gl.deleteRenderbuffer(rbo);
+    }
+  }
+
   uniforms = {
     tex: gl.getUniformLocation(prog, 'u_tex'),
     outSize: gl.getUniformLocation(prog, 'u_outSize'),
@@ -249,6 +289,8 @@ function initWebGL(w, h) {
     bcs: gl.getUniformLocation(prog, 'u_bcs'),
   };
 
+  glPackW = packW;
+  glPackH = packH;
   nv12Buf = new Uint8Array(packW * packH * 4);
   return true;
 }
@@ -267,16 +309,23 @@ function renderSourceAndSend(source, srcW, srcH) {
 
   if (!initWebGL(outW, outH) || !gl || !glProg || !nv12Buf) return;
 
-  const packW = glCanvas.width;
-  const packH = glCanvas.height;
+  const packW = glPackW;
+  const packH = glPackH;
 
+  gl.bindFramebuffer(gl.FRAMEBUFFER, glFbo);
   gl.viewport(0, 0, packW, packH);
   gl.useProgram(glProg);
   gl.bindVertexArray(glVao);
 
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, glTex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+  try {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+  } catch {
+    stopTrackLoop();
+    self.postMessage({ type: 'need-bitmap-fallback' });
+    return;
+  }
 
   const effectiveRot =
     visual.rotation !== 0 ? visual.rotation : skipAutoRot ? 0 : autoRotation;
@@ -309,6 +358,13 @@ function renderSourceAndSend(source, srcW, srcH) {
 
 function stopTrackLoop() {
   loopToken++;
+  if (activeReader) {
+    const r = activeReader;
+    activeReader = null;
+    try {
+      r.cancel();
+    } catch {}
+  }
   if (track) {
     try {
       track.stop();
@@ -384,40 +440,62 @@ function closeWs() {
   }
 }
 
+async function runReadableLoop(readable, token) {
+  let reader;
+  try {
+    reader = readable.getReader();
+    activeReader = reader;
+  } catch {
+    self.postMessage({ type: 'need-bitmap-fallback' });
+    return;
+  }
+
+  try {
+    while (running && token === loopToken) {
+      let res;
+      try {
+        res = await reader.read();
+      } catch {
+        break;
+      }
+      if (!res || res.done || !res.value) break;
+      const frame = res.value;
+      try {
+        if (running && token === loopToken) {
+          const fw = frame.displayWidth || frame.codedWidth;
+          const fh = frame.displayHeight || frame.codedHeight;
+          renderSourceAndSend(frame, fw, fh);
+        }
+      } finally {
+        frame.close();
+      }
+    }
+  } finally {
+    if (activeReader === reader) {
+      activeReader = null;
+    }
+    try {
+      reader.releaseLock();
+    } catch {}
+  }
+}
+
 async function runTrackProcessor(incomingTrack, token) {
   if (typeof self.MediaStreamTrackProcessor !== 'function') {
     self.postMessage({ type: 'need-bitmap-fallback' });
     return;
   }
 
-  let reader;
+  let readable;
   try {
     const proc = new self.MediaStreamTrackProcessor({ track: incomingTrack });
-    reader = proc.readable.getReader();
+    readable = proc.readable;
   } catch {
     self.postMessage({ type: 'need-bitmap-fallback' });
     return;
   }
 
-  while (running && token === loopToken) {
-    let res;
-    try {
-      res = await reader.read();
-    } catch {
-      break;
-    }
-    if (!res || res.done || !res.value) break;
-    const frame = res.value;
-    try {
-      if (running && token === loopToken) {
-        const fw = frame.displayWidth || frame.codedWidth;
-        const fh = frame.displayHeight || frame.codedHeight;
-        renderSourceAndSend(frame, fw, fh);
-      }
-    } finally {
-      frame.close();
-    }
-  }
+  await runReadableLoop(readable, token);
 }
 
 self.onmessage = (e) => {
@@ -444,6 +522,18 @@ self.onmessage = (e) => {
     if (msg.visual) visual = msg.visual;
     if (typeof msg.autoRotation === 'number') autoRotation = msg.autoRotation;
     if (typeof msg.extraZoom === 'number') extraZoom = msg.extraZoom;
+    return;
+  }
+
+  if (msg.type === 'set-readable') {
+    stopTrackLoop();
+    skipAutoRot = Boolean(msg.skipAutoRot);
+    if (msg.readable) {
+      const myToken = loopToken;
+      runReadableLoop(msg.readable, myToken);
+    } else if (ws && wsReady && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'standby' }));
+    }
     return;
   }
 
@@ -488,6 +578,7 @@ export class VirtualCamFeeder {
   private running = false;
   private currentSourceKind: 'none' | 'webrtc' | 'tcp' = 'none';
   private currentTrackId: string | null = null;
+  private activeClonedTrack: MediaStreamTrack | null = null;
   private tcpCaptureStream: MediaStream | null = null;
   private bitmapFallbackTimer: number | null = null;
   private getFallbackElement: (() => HTMLVideoElement | HTMLCanvasElement | null) | null = null;
@@ -517,11 +608,13 @@ export class VirtualCamFeeder {
           fps?: number;
         };
         if (msg?.type === 'need-bitmap-fallback') {
+          this.releaseActiveClonedTrack();
           this.startBitmapFallbackLoop();
         } else if (msg?.type === 'server-stopped') {
           this.running = false;
           this.currentSourceKind = 'none';
           this.currentTrackId = null;
+          this.releaseActiveClonedTrack();
           this.releaseTcpCaptureStream();
           this.stopBitmapFallbackLoop();
           this.onServerStopped?.();
@@ -539,9 +632,12 @@ export class VirtualCamFeeder {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}/vcam`;
 
+    const wasRunning = this.running;
     this.running = true;
-    this.currentSourceKind = 'none';
-    this.currentTrackId = null;
+    if (!wasRunning) {
+      this.currentSourceKind = 'none';
+      this.currentTrackId = null;
+    }
 
     this.worker.postMessage({
       type: 'start',
@@ -586,6 +682,7 @@ export class VirtualCamFeeder {
       if (this.currentSourceKind === 'webrtc' && this.currentTrackId === videoTrack.id) {
         return;
       }
+      this.releaseActiveClonedTrack();
       this.releaseTcpCaptureStream();
       this.stopBitmapFallbackLoop();
       this.currentSourceKind = 'webrtc';
@@ -593,15 +690,7 @@ export class VirtualCamFeeder {
       this.getFallbackElement = () => params.videoEl;
       this.fallbackSkipAutoRot = false;
 
-      const cloned = videoTrack.clone();
-      this.worker.postMessage(
-        {
-          type: 'set-track',
-          track: cloned,
-          skipAutoRot: false,
-        },
-        [cloned],
-      );
+      this.attachTrackToWorker(videoTrack, false);
       return;
     }
 
@@ -609,26 +698,24 @@ export class VirtualCamFeeder {
       if (this.currentSourceKind === 'tcp') {
         return;
       }
+      this.releaseActiveClonedTrack();
       this.releaseTcpCaptureStream();
       this.stopBitmapFallbackLoop();
-      const captured = params.canvasEl.captureStream(Math.max(15, params.fps));
-      const canvasTrack = captured.getVideoTracks()[0] ?? null;
-      if (canvasTrack) {
+      let captured: MediaStream | null = null;
+      try {
+        captured = params.canvasEl.captureStream(Math.max(15, params.fps));
+      } catch {
+        captured = null;
+      }
+      const canvasTrack = captured?.getVideoTracks()[0] ?? null;
+      if (captured && canvasTrack) {
         this.tcpCaptureStream = captured;
         this.currentSourceKind = 'tcp';
         this.currentTrackId = canvasTrack.id;
         this.getFallbackElement = () => params.canvasEl;
         this.fallbackSkipAutoRot = false;
 
-        const cloned = canvasTrack.clone();
-        this.worker.postMessage(
-          {
-            type: 'set-track',
-            track: cloned,
-            skipAutoRot: false,
-          },
-          [cloned],
-        );
+        this.attachTrackToWorker(canvasTrack, false);
         return;
       }
     }
@@ -636,16 +723,87 @@ export class VirtualCamFeeder {
     if (this.currentSourceKind !== 'none') {
       this.currentSourceKind = 'none';
       this.currentTrackId = null;
+      this.releaseActiveClonedTrack();
       this.releaseTcpCaptureStream();
       this.stopBitmapFallbackLoop();
       this.worker.postMessage({ type: 'standby' });
     }
   }
 
+  private attachTrackToWorker(sourceTrack: MediaStreamTrack, skipAutoRot: boolean): void {
+    if (!this.worker) return;
+
+    // 1. Chromium / Brave / Chrome / Edge: MediaStreamTrackProcessor lives on Window (main thread),
+    // and remote WebRTC MediaStreamTracks are NOT Transferable, whereas proc.readable (ReadableStream<VideoFrame>)
+    // IS standard Transferable so the Worker consumes zero-copy VideoFrames off-thread.
+    const TrackProcessorCtor = (
+      window as unknown as {
+        MediaStreamTrackProcessor?: new (init: {
+          track: MediaStreamTrack;
+        }) => { readable: ReadableStream<unknown> };
+      }
+    ).MediaStreamTrackProcessor;
+
+    if (typeof TrackProcessorCtor === 'function') {
+      let cloned: MediaStreamTrack | null = null;
+      try {
+        cloned = sourceTrack.clone();
+        const proc = new TrackProcessorCtor({ track: cloned });
+        const readable = proc.readable;
+        this.activeClonedTrack = cloned;
+        this.worker.postMessage(
+          {
+            type: 'set-readable',
+            readable,
+            skipAutoRot,
+          },
+          [readable],
+        );
+        return;
+      } catch {
+        if (cloned) {
+          try {
+            cloned.stop();
+          } catch {
+            // Ignore
+          }
+        }
+        this.activeClonedTrack = null;
+      }
+    }
+
+    // 2. Browsers where MediaStreamTrack itself is Transferable and processed inside DedicatedWorker
+    let clonedForWorker: MediaStreamTrack | null = null;
+    try {
+      clonedForWorker = sourceTrack.clone();
+      this.worker.postMessage(
+        {
+          type: 'set-track',
+          track: clonedForWorker,
+          skipAutoRot,
+        },
+        [clonedForWorker as unknown as Transferable],
+      );
+      return;
+    } catch {
+      if (clonedForWorker) {
+        try {
+          clonedForWorker.stop();
+        } catch {
+          // Ignore
+        }
+      }
+    }
+
+    // 3. Universal safe fallback via ImageBitmap transfers
+    this.startBitmapFallbackLoop();
+  }
+
   public stop(): void {
     this.running = false;
     this.currentSourceKind = 'none';
     this.currentTrackId = null;
+    this.releaseActiveClonedTrack();
     this.releaseTcpCaptureStream();
     this.stopBitmapFallbackLoop();
 
@@ -662,6 +820,17 @@ export class VirtualCamFeeder {
     if (this.workerUrl) {
       URL.revokeObjectURL(this.workerUrl);
       this.workerUrl = null;
+    }
+  }
+
+  private releaseActiveClonedTrack(): void {
+    if (this.activeClonedTrack) {
+      try {
+        this.activeClonedTrack.stop();
+      } catch {
+        // Ignore
+      }
+      this.activeClonedTrack = null;
     }
   }
 

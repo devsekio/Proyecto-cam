@@ -1,18 +1,18 @@
 {
   "cameraConfig": {
     "facingMode": "environment",
-    "preset": "1080p30",
-    "maxBitrateKbps": 5500,
+    "preset": "720p60",
+    "maxBitrateKbps": 6500,
     "zoom": 1,
     "torch": false,
     "oledBlackout": false,
-    "autoEcoMode": true,
-    "transportMode": "auto"
+    "autoEcoMode": false,
+    "transportMode": "webrtc"
   },
   "visualConfig": {
     "mirrorX": false,
     "flipY": false,
-    "rotation": 90,
+    "rotation": 0,
     "digitalZoom": 1,
     "panX": 0,
     "panY": 0,

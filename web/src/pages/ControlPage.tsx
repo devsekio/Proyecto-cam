@@ -576,6 +576,7 @@ export function ControlPage() {
           syncPreviewSubscription();
           if (data.active) {
             ensureFeederRunning(data);
+            setStreamRevision((prev) => prev + 1);
           } else {
             vcamFeederRef.current?.stop();
           }
@@ -794,6 +795,20 @@ export function ControlPage() {
   const selectedIface = network?.interfaces[selectedIfaceIdx] ?? null;
   const extraZoom = cameraStatus.capabilities.zoom ? 1 : cameraConfig.zoom;
   const autoRotation = cameraStatus.autoRotation ?? 0;
+  const effectiveRotation = visualConfig.rotation !== 0 ? visualConfig.rotation : autoRotation;
+  const quarterRotated = effectiveRotation === 90 || effectiveRotation === 270;
+  const displayResW =
+    activeStats && activeStats.width > 0
+      ? quarterRotated
+        ? activeStats.height
+        : activeStats.width
+      : cameraStatus.actualWidth;
+  const displayResH =
+    activeStats && activeStats.height > 0
+      ? quarterRotated
+        ? activeStats.width
+        : activeStats.height
+      : cameraStatus.actualHeight;
   const videoStyle = buildVideoStyle(visualConfig, extraZoom, false, autoRotation, 'box-16-9');
   const canvasStyle = buildVideoStyle(visualConfig, extraZoom, false, autoRotation, 'box-16-9');
 
@@ -1288,11 +1303,7 @@ export function ControlPage() {
               <span>
                 Resolución:{' '}
                 <strong>
-                  {activeStats && activeStats.width > 0
-                    ? `${activeStats.width}×${activeStats.height}`
-                    : cameraStatus.actualWidth > 0
-                      ? `${cameraStatus.actualWidth}×${cameraStatus.actualHeight}`
-                      : '—'}
+                  {displayResW > 0 && displayResH > 0 ? `${displayResW}×${displayResH}` : '—'}
                 </strong>
               </span>
               <span>

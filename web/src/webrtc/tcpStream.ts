@@ -32,6 +32,9 @@ export class TcpStreamSender {
   private mainForceKey = true;
   private mainFrameCount = 0;
   private mainPtsUs = 0;
+  private mainMetaRotIdx = 0;
+  private mainMetaFlip = false;
+  private mainHasMetaOrientation = false;
   private canvas: HTMLCanvasElement | null = null;
   private ctx: CanvasRenderingContext2D | null = null;
   private encodingJpeg = false;
@@ -49,6 +52,7 @@ export class TcpStreamSender {
   private mediaTrack: MediaStreamTrack | null = null;
   private config: CameraConfig;
   private autoRotation: 0 | 90 | 180 | 270 = 0;
+  private fallbackSensorRot: 0 | 90 | 180 | 270 = 0;
   private onViewerCountChange?: (count: number) => void;
   private onLatencyUpdate?: (latencyMs: number) => void;
 
@@ -100,6 +104,7 @@ export class TcpStreamSender {
         fps: spec.fps,
         bitrateBps: clampTcpBitrateBps(this.config.maxBitrateKbps, spec.width),
         autoRotIdx: rotationToIndex(this.autoRotation),
+        fallbackRotIdx: rotationToIndex(this.fallbackSensorRot),
       });
     }
 
@@ -108,12 +113,19 @@ export class TcpStreamSender {
     }
   }
 
-  public setAutoRotation(rotation: 0 | 90 | 180 | 270): void {
+  public setAutoRotation(
+    rotation: 0 | 90 | 180 | 270,
+    fallbackSensorRot?: 0 | 90 | 180 | 270,
+  ): void {
     this.autoRotation = rotation;
+    if (fallbackSensorRot !== undefined) {
+      this.fallbackSensorRot = fallbackSensorRot;
+    }
     if (this.worker && this.workerActive) {
       this.worker.postMessage({
         type: 'update',
         autoRotIdx: rotationToIndex(rotation),
+        fallbackRotIdx: rotationToIndex(this.fallbackSensorRot),
       });
     }
   }
@@ -225,6 +237,7 @@ export class TcpStreamSender {
           fps: spec.fps,
           bitrateBps: clampTcpBitrateBps(this.config.maxBitrateKbps, spec.width),
           autoRotIdx: rotationToIndex(this.autoRotation),
+          fallbackRotIdx: rotationToIndex(this.fallbackSensorRot),
         },
         [clonedTrack],
       );
@@ -277,6 +290,9 @@ export class TcpStreamSender {
     this.mainBaseConfig = null;
     this.mainEncoderDims = '';
     this.mainEncoderRate = '';
+    this.mainHasMetaOrientation = false;
+    this.mainMetaRotIdx = 0;
+    this.mainMetaFlip = false;
   }
 
   private stopCapturePipeline(): void {
@@ -444,23 +460,41 @@ export class TcpStreamSender {
 
         if (chosenCfg) {
           this.mainEncoder = new VideoEncoder({
-            output: (chunk) => {
+            output: (chunk, metadata) => {
               if (!this.running || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
               if (this.ws.bufferedAmount > EMERGENCY_DROP_ENCODED_BYTES) {
                 this.mainForceKey = true;
                 return;
               }
+              const dcfg = metadata?.decoderConfig as
+                | (VideoDecoderConfig & { rotation?: number; flip?: boolean })
+                | undefined;
+              if (dcfg) {
+                if (typeof dcfg.rotation === 'number') {
+                  const norm = (((Math.round(dcfg.rotation / 90) * 90) % 360) + 360) % 360;
+                  this.mainMetaRotIdx = rotationToIndex(norm as 0 | 90 | 180 | 270);
+                  this.mainHasMetaOrientation = true;
+                }
+                if (typeof dcfg.flip === 'boolean') {
+                  this.mainMetaFlip = dcfg.flip;
+                }
+              }
+
               const isKey = chunk.type === 'key';
               const seq = ++this.sentSeq;
               this.sendTimes.set(seq, performance.now());
 
               this.mainPtsUs = (this.mainPtsUs + Math.round(1_000_000 / Math.max(15, spec.fps))) >>> 0;
-              const rotIdx = vw < vh ? rotationToIndex(this.autoRotation) : 0;
+              const intrinsicRotIdx = this.mainHasMetaOrientation ? this.mainMetaRotIdx : 0;
+              const intrinsicFlip = this.mainHasMetaOrientation ? this.mainMetaFlip : false;
 
               const packet = new ArrayBuffer(12 + chunk.byteLength);
               const view = new DataView(packet);
               view.setUint8(0, MAGIC_H264);
-              view.setUint8(1, (isKey ? 1 : 0) | ((rotIdx & 0x03) << 1));
+              view.setUint8(
+                1,
+                (isKey ? 1 : 0) | ((intrinsicRotIdx & 0x03) << 1) | (intrinsicFlip ? 0x08 : 0),
+              );
               view.setUint8(2, this.mainCodecIdx);
               view.setUint8(3, 0);
               view.setUint32(4, seq, false);
@@ -545,7 +579,6 @@ export class TcpStreamSender {
 
     this.encodingJpeg = true;
     this.lastSendAt = now;
-    const rotIdx = vw < vh ? rotationToIndex(this.autoRotation) : 0;
 
     this.canvas.toBlob(
       (blob) => {
@@ -560,7 +593,7 @@ export class TcpStreamSender {
         const header = new ArrayBuffer(8);
         const view = new DataView(header);
         view.setUint8(0, MAGIC_JPEG);
-        view.setUint8(1, (rotIdx & 0x03) << 1);
+        view.setUint8(1, 0);
         view.setUint16(2, 0, false);
         view.setUint32(4, seq, false);
         this.ws.send(new Blob([header, blob]));
@@ -580,7 +613,8 @@ export class TcpStreamReceiver {
   private lastH264Seq = 0;
   private lastRawPtsUs = -1;
   private ptsEpochOffsetUs = 0;
-  private packetAutoRotation: 0 | 90 | 180 | 270 = 0;
+  private packetIntrinsicRot: 0 | 90 | 180 | 270 = 0;
+  private packetIntrinsicFlip = false;
 
   private running = false;
   private decodingJpeg = false;
@@ -700,26 +734,49 @@ export class TcpStreamReceiver {
     source: CanvasImageSource,
     srcW: number,
     srcH: number,
-    autoRot: 0 | 90 | 180 | 270,
+    intrinsicRot: 0 | 90 | 180 | 270,
+    intrinsicFlip = false,
   ): void {
     const canvas = this.getCanvas();
     if (!canvas) return;
 
-    // Render raw unrotated pixels so GPU CSS / WebGL applies (visual.rotation || autoRotation)
-    // identically to WebRTC without double-rotating when manual rotation is set.
-    if (canvas.width !== srcW || canvas.height !== srcH) {
-      canvas.width = srcW;
-      canvas.height = srcH;
+    // Normalize hardware sensor orientation (from WebCodecs decoderConfig.rotation / flip)
+    // so <canvas> has the exact same portrait/landscape orientation as Safari's <video> and WebRTC!
+    let effRot = intrinsicRot;
+    if ((effRot === 90 || effRot === 270) && srcW < srcH) {
+      // Already transposed into portrait by the encoder
+      effRot = 0;
+    }
+
+    const swap = effRot === 90 || effRot === 270;
+    const outW = swap ? srcH : srcW;
+    const outH = swap ? srcW : srcH;
+
+    if (canvas.width !== outW || canvas.height !== outH) {
+      canvas.width = outW;
+      canvas.height = outH;
     }
 
     const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
     if (ctx) {
-      ctx.drawImage(source, 0, 0);
+      if (effRot === 0 && !intrinsicFlip) {
+        ctx.drawImage(source, 0, 0);
+      } else {
+        ctx.save();
+        ctx.translate(outW / 2, outH / 2);
+        if (effRot !== 0) {
+          ctx.rotate((effRot * Math.PI) / 180);
+        }
+        if (intrinsicFlip) {
+          ctx.scale(-1, 1);
+        }
+        ctx.drawImage(source, -srcW / 2, -srcH / 2);
+        ctx.restore();
+      }
     }
 
-    const swap = autoRot === 90 || autoRot === 270;
-    this.lastWidth = swap ? srcH : srcW;
-    this.lastHeight = swap ? srcW : srcH;
+    this.lastWidth = outW;
+    this.lastHeight = outH;
     this.framesInWindow++;
     if (!this.firstFrameFired) {
       this.firstFrameFired = true;
@@ -748,13 +805,14 @@ export class TcpStreamReceiver {
       if (magic === MAGIC_H264 && buf.byteLength > 12) {
         const flags = view.getUint8(1);
         const isKey = (flags & 1) === 1;
-        const autoRot = indexToRotation(flags >> 1);
+        const intrinsicRot = indexToRotation(flags >> 1);
+        const intrinsicFlip = (flags & 0x08) !== 0;
         const codecIdx = view.getUint8(2);
         const seq = view.getUint32(4, false);
         const timestampUs = view.getUint32(8, false);
         const payload = new Uint8Array(buf, 12);
 
-        this.handleH264Packet(seq, isKey, autoRot, codecIdx, timestampUs, payload);
+        this.handleH264Packet(seq, isKey, intrinsicRot, intrinsicFlip, codecIdx, timestampUs, payload);
         return;
       }
 
@@ -791,7 +849,8 @@ export class TcpStreamReceiver {
   private handleH264Packet(
     seq: number,
     isKey: boolean,
-    autoRot: 0 | 90 | 180 | 270,
+    intrinsicRot: 0 | 90 | 180 | 270,
+    intrinsicFlip: boolean,
     codecIdx: number,
     timestampUs: number,
     payload: Uint8Array,
@@ -811,7 +870,8 @@ export class TcpStreamReceiver {
       return;
     }
 
-    this.packetAutoRotation = autoRot;
+    this.packetIntrinsicRot = intrinsicRot;
+    this.packetIntrinsicFlip = intrinsicFlip;
 
     if (isKey) {
       const spsCodec = extractAvcCodecFromAnnexB(payload);
@@ -827,7 +887,13 @@ export class TcpStreamReceiver {
                 if (!this.running) return;
                 const fw = frame.displayWidth || frame.codedWidth;
                 const fh = frame.displayHeight || frame.codedHeight;
-                this.renderSourceToCanvas(frame, fw, fh, this.packetAutoRotation);
+                this.renderSourceToCanvas(
+                  frame,
+                  fw,
+                  fh,
+                  this.packetIntrinsicRot,
+                  this.packetIntrinsicFlip,
+                );
               } finally {
                 frame.close();
               }

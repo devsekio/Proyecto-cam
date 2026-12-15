@@ -90,6 +90,13 @@ let seq = 0;
 let ackedSeq = 0;
 let wsBufferedBytes = 0;
 let autoRotIdx = 0;
+let fallbackRotIdx = 0;
+let metaRotIdx = 0;
+let metaFlip = false;
+let hasMetaOrientation = false;
+let framePropRotIdx = 0;
+let framePropFlip = false;
+let hasFramePropOrientation = false;
 let targetFps = 30;
 let bitrateBps = 5500000;
 let lastEncodeMs = 0;
@@ -119,6 +126,14 @@ async function pickSupportedConfig(width, height, fps, bps) {
   return null;
 }
 
+function rotDegreesToIdx(deg) {
+  const norm = (((Math.round(deg / 90) * 90) % 360) + 360) % 360;
+  if (norm === 90) return 1;
+  if (norm === 180) return 2;
+  if (norm === 270) return 3;
+  return 0;
+}
+
 function closeEncoder() {
   if (encoder) {
     try {
@@ -129,6 +144,9 @@ function closeEncoder() {
   activeBaseConfig = null;
   configuredDims = '';
   configuredRate = '';
+  hasMetaOrientation = false;
+  metaRotIdx = 0;
+  metaFlip = false;
 }
 
 function stopAll() {
@@ -175,6 +193,7 @@ self.onmessage = async (e) => {
     if (typeof msg.fps === 'number') targetFps = msg.fps;
     if (typeof msg.bitrateBps === 'number') bitrateBps = msg.bitrateBps;
     if (typeof msg.autoRotIdx === 'number') autoRotIdx = msg.autoRotIdx;
+    if (typeof msg.fallbackRotIdx === 'number') fallbackRotIdx = msg.fallbackRotIdx;
     return;
   }
 
@@ -196,6 +215,10 @@ self.onmessage = async (e) => {
     targetFps = msg.fps || 30;
     bitrateBps = msg.bitrateBps || 5500000;
     autoRotIdx = msg.autoRotIdx || 0;
+    fallbackRotIdx = msg.fallbackRotIdx || 0;
+    hasFramePropOrientation = false;
+    framePropRotIdx = 0;
+    framePropFlip = false;
     running = true;
     forceKeyFrame = true;
     frameCounter = 0;
@@ -242,9 +265,19 @@ self.onmessage = async (e) => {
           continue;
         }
 
-        const fw = frame.displayWidth || frame.codedWidth;
-        const fh = frame.displayHeight || frame.codedHeight;
+        const visW = frame.visibleRect && frame.visibleRect.width ? frame.visibleRect.width : 0;
+        const visH = frame.visibleRect && frame.visibleRect.height ? frame.visibleRect.height : 0;
+        const fw = visW || frame.displayWidth || frame.codedWidth;
+        const fh = visH || frame.displayHeight || frame.codedHeight;
         if (!fw || !fh) continue;
+
+        if (typeof frame.rotation === 'number') {
+          framePropRotIdx = rotDegreesToIdx(frame.rotation);
+          hasFramePropOrientation = true;
+        }
+        if (typeof frame.flip === 'boolean') {
+          framePropFlip = frame.flip;
+        }
 
         const nextDims = fw + 'x' + fh;
         const nextRate = targetFps + ':' + bitrateBps;
@@ -260,17 +293,43 @@ self.onmessage = async (e) => {
           chosenCodecIdx = picked.idx;
           activeBaseConfig = picked.config;
           encoder = new VideoEncoder({
-            output: (chunk) => {
+            output: (chunk, metadata) => {
               if (!running) return;
+              const dcfg = metadata && metadata.decoderConfig;
+              if (dcfg) {
+                if (typeof dcfg.rotation === 'number') {
+                  metaRotIdx = rotDegreesToIdx(dcfg.rotation);
+                  hasMetaOrientation = true;
+                }
+                if (typeof dcfg.flip === 'boolean') {
+                  metaFlip = dcfg.flip;
+                }
+              }
+
               const isKey = chunk.type === 'key';
               const curSeq = ++seq;
-              const rot = fw < fh ? autoRotIdx : 0;
+              const intrinsicRotIdx = hasMetaOrientation
+                ? metaRotIdx
+                : hasFramePropOrientation
+                  ? framePropRotIdx
+                  : fw > fh
+                    ? fallbackRotIdx
+                    : 0;
+              const intrinsicFlip = hasMetaOrientation
+                ? metaFlip
+                : hasFramePropOrientation
+                  ? framePropFlip
+                  : false;
+
               syntheticPtsUs = (syntheticPtsUs + Math.round(1000000 / Math.max(15, targetFps))) >>> 0;
 
               const packet = new ArrayBuffer(12 + chunk.byteLength);
               const view = new DataView(packet);
               view.setUint8(0, MAGIC_H264);
-              view.setUint8(1, (isKey ? 1 : 0) | ((rot & 0x03) << 1));
+              view.setUint8(
+                1,
+                (isKey ? 1 : 0) | ((intrinsicRotIdx & 0x03) << 1) | (intrinsicFlip ? 0x08 : 0),
+              );
               view.setUint8(2, chosenCodecIdx);
               view.setUint8(3, 0);
               view.setUint32(4, curSeq, false);
